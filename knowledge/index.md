@@ -16,6 +16,7 @@ single concept with YAML frontmatter and a markdown body.
 * [Access Control Layers](security/access-control.md) - the four-layer defense-in-depth pattern that gates a feature to a role.
 * [Claude Hardening](security/claude-hardening.md) - managed settings + the genie-UID egress allowlist firewall that bound what a bypass-permissions Claude session on a VM can read and reach.
 * [Browser→VM Code Proxy](vps/code-server-proxy.md) - how "Open in VS Code" serves code-server on a VPS through the Manager over SSH, with token-gated access and no per-VM domain configuration.
+* [Mail](mail.md) - @domain mailboxes on Railway via SendGrid (Inbound Parse webhook + Mail Send), per-user mailboxes, catch-all, threading, DNS setup.
 
 # Log
 

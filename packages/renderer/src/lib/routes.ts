@@ -14,12 +14,14 @@ type NavRole = "user" | "tazcloud" | "admin" | "superadmin" | undefined | null;
 // "clouds" is NOT in the standard-user set: plain users can't provision/manage
 // VMs, so the Clouds nav + /clouds route are hidden from them entirely. It stays
 // available to tazcloud (cloud-focused role) and admins/superadmins.
-const STANDARD_USER_NAVS = new Set<NavKey>(["projects", "tracker", "chat", "history", "settings", "agents"]);
+// "mail" is open to every role: the panel only shows mailboxes the user is a
+// member of (the manager scopes every mail:* request).
+const STANDARD_USER_NAVS = new Set<NavKey>(["projects", "tracker", "chat", "history", "settings", "agents", "mail"]);
 const TAZCLOUD_EXTRA_NAVS = new Set<NavKey>(["recipes", "clouds"]);
 const ADMIN_NAVS = new Set<NavKey>([
   "projects", "processes", "docker", "docs", "chat", "history", "tracker",
   "settings", "admin", "architecture", "topology", "users", "security", "help", "ssh",
-  "agents", "clouds",
+  "agents", "clouds", "mail",
   // "logs" is superadmin-only (manager process logs may carry cross-tenant
   // detail); superadmins bypass this list entirely.
 ]);
@@ -67,6 +69,7 @@ const NAV_TO_PATH: Record<NavKey, string> = {
   agents: "agents",
   server: "server",
   knowledge: "knowledge",
+  mail: "mail",
 };
 
 const VALID_CLOUD_SUBTABS = new Set<CloudSubTab>(["do", "taz", "hetzner"]);

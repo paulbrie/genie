@@ -41,6 +41,7 @@ const BOOT_MIGRATIONS: { id: string; run: () => Promise<void> }[] = [
   { id: "knowledge_docs", run: migrateKnowledgeDocs },
   { id: "vps_activity_events", run: migrateVpsActivityEvents },
   { id: "vps_sso_keys", run: migrateVpsSsoKeys },
+  { id: "mail", run: migrateMail },
 ];
 
 async function tableExists(tableName: string): Promise<boolean> {
@@ -95,6 +96,7 @@ async function migrationTablesExist(id: string): Promise<boolean> {
     case "connection_log": return tableExists("connection_log");
     case "vps_activity_events": return tableExists("vps_activity_events");
     case "vps_sso_keys": return tableExists("vps_sso_keys");
+    case "mail": return tableExists("mail_messages");
     // security_scan_project only adds a column (idempotent ALTER) — let the
     // catch-up path run it rather than guessing from a table name.
     default: return false;
@@ -602,6 +604,69 @@ export async function migrateVpsSsoKeys(): Promise<void> {
     created_at TIMESTAMPTZ DEFAULT NOW() NOT NULL,
     expires_at TIMESTAMPTZ
   )`);
+}
+
+/** Mail on the Genie mail domain: mailboxes, their members, messages and
+ *  attachment metadata (see mail/mail-service.ts). Idempotent. */
+export async function migrateMail(): Promise<void> {
+  const db = getDb();
+  await db.execute(sql`CREATE TABLE IF NOT EXISTS mail_mailboxes (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    address TEXT NOT NULL UNIQUE,
+    display_name TEXT DEFAULT '' NOT NULL,
+    created_by UUID REFERENCES users(id) ON DELETE SET NULL,
+    created_at TIMESTAMP DEFAULT NOW() NOT NULL
+  )`);
+  await db.execute(sql`CREATE TABLE IF NOT EXISTS mail_mailbox_members (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    mailbox_id UUID NOT NULL REFERENCES mail_mailboxes(id) ON DELETE CASCADE,
+    user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at TIMESTAMP DEFAULT NOW() NOT NULL
+  )`);
+  await db.execute(sql`CREATE UNIQUE INDEX IF NOT EXISTS uq_mail_mailbox_members ON mail_mailbox_members(mailbox_id, user_id)`);
+  await db.execute(sql`CREATE INDEX IF NOT EXISTS idx_mail_mailbox_members_user ON mail_mailbox_members(user_id)`);
+  await db.execute(sql`CREATE TABLE IF NOT EXISTS mail_messages (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    mailbox_id UUID REFERENCES mail_mailboxes(id) ON DELETE SET NULL,
+    direction TEXT NOT NULL,
+    thread_id UUID NOT NULL,
+    thread_subject TEXT DEFAULT '' NOT NULL,
+    message_id_header TEXT,
+    in_reply_to TEXT,
+    references_header TEXT,
+    from_address TEXT NOT NULL,
+    from_name TEXT DEFAULT '' NOT NULL,
+    to_addresses JSONB DEFAULT '[]'::jsonb NOT NULL,
+    cc_addresses JSONB DEFAULT '[]'::jsonb NOT NULL,
+    mailbox_address TEXT NOT NULL,
+    reply_to TEXT,
+    subject TEXT DEFAULT '' NOT NULL,
+    text_body TEXT DEFAULT '' NOT NULL,
+    html_body TEXT,
+    snippet TEXT DEFAULT '' NOT NULL,
+    is_read BOOLEAN DEFAULT FALSE NOT NULL,
+    spam_score REAL,
+    auth_results JSONB,
+    status TEXT NOT NULL,
+    error TEXT,
+    sent_by_user_id UUID REFERENCES users(id) ON DELETE SET NULL,
+    deleted_at TIMESTAMP,
+    created_at TIMESTAMP DEFAULT NOW() NOT NULL
+  )`);
+  await db.execute(sql`CREATE INDEX IF NOT EXISTS idx_mail_messages_mailbox_created ON mail_messages(mailbox_id, created_at)`);
+  await db.execute(sql`CREATE INDEX IF NOT EXISTS idx_mail_messages_thread ON mail_messages(thread_id)`);
+  await db.execute(sql`CREATE INDEX IF NOT EXISTS idx_mail_messages_msgid ON mail_messages(message_id_header)`);
+  await db.execute(sql`CREATE TABLE IF NOT EXISTS mail_attachments (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    message_id UUID NOT NULL REFERENCES mail_messages(id) ON DELETE CASCADE,
+    filename TEXT NOT NULL,
+    content_type TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    content_id TEXT,
+    storage_key TEXT,
+    created_at TIMESTAMP DEFAULT NOW() NOT NULL
+  )`);
+  await db.execute(sql`CREATE INDEX IF NOT EXISTS idx_mail_attachments_message ON mail_attachments(message_id)`);
 }
 
 /** Base image template edit history. Idempotent. */

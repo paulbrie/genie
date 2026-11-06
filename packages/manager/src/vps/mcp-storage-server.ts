@@ -107,7 +107,7 @@ const TOOLS = [
   },
 ];
 
-function getS3Client(): S3Client | null {
+export function getS3Client(): S3Client | null {
   const bucket = process.env.BUCKET_NAME;
   const region = process.env.BUCKET_REGION;
   const accessKeyId = process.env.BUCKET_ACCESS_KEY_ID;
@@ -124,7 +124,7 @@ function getS3Client(): S3Client | null {
   });
 }
 
-function getBucketName(): string {
+export function getBucketName(): string {
   return process.env.BUCKET_NAME || "";
 }
 

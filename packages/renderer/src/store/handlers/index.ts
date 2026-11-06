@@ -21,6 +21,7 @@ import { handlers as sshHandlers } from "./ssh";
 import { handlers as agentsHandlers } from "./agents";
 import { handlers as serverMetricsHandlers } from "./server-metrics";
 import { handlers as knowledgeHandlers } from "./knowledge";
+import { handlers as mailHandlers } from "./mail";
 import type { HandlerMap } from "./types";
 
 const handlers: HandlerMap = Object.assign(
@@ -48,6 +49,7 @@ const handlers: HandlerMap = Object.assign(
   agentsHandlers,
   serverMetricsHandlers,
   knowledgeHandlers,
+  mailHandlers,
 );
 
 export function handleWsMessage(msg: { type: string; payload: any }): void {

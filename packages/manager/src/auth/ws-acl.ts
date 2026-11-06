@@ -162,6 +162,12 @@ const NAMESPACE_DEFAULTS: Record<string, AclEntry> = {
   process: { send: "admin", receive: "admin" },
   ssh: { send: "admin", receive: "admin" },
 
+  // Mail on the Genie mail domain. Any user may ask; the handler scopes every
+  // request to mailboxes the caller is a member of. Setup and mailbox
+  // management are superadmin-only.
+  mail: { send: "user", receive: "user", scope: "self" },
+  "mail:admin": { send: "superadmin", receive: "superadmin" },
+
   // Superadmin-only namespace.
   recipes: { send: "superadmin", receive: "superadmin" },
   // Read-only conceptual docs about how Genie is built, served from the repo's

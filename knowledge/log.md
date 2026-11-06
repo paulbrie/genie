@@ -1,5 +1,8 @@
 # Genie Knowledge Bundle — Update Log
 
+## 2026-11-06
+* **Creation**: Added [Mail](/mail.md) — @domain mailboxes without a mail server: SendGrid Inbound Parse → path-secret webhook, SendGrid sending, mailboxes + catch-all, threading, Namecheap DNS setup.
+
 ## 2026-07-31
 * **Creation**: Added [Claude Hardening](/security/claude-hardening.md) — managed settings denying credential reads + the genie-UID egress allowlist firewall (`genie-firewall`, `vps:firewall:*` UI management), and its honest limits.
 

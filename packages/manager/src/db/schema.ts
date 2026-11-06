@@ -488,6 +488,92 @@ export const emailLogs = pgTable("email_logs", {
   index("idx_email_logs_created").on(t.createdAt),
 ]);
 
+// ─── Mail (@<mail domain> mailboxes) ───────────────────────────────────────
+// Inbound arrives through SendGrid Inbound Parse (POST /api/mail/inbound/<secret>),
+// outbound leaves through SendGrid. See mail/mail-service.ts.
+
+/** One address on the mail domain (e.g. "paul@spiridus.sh"). Mail to an address
+ *  with no row here lands in the catch-all (mailbox_id NULL), superadmin-only. */
+export const mailMailboxes = pgTable("mail_mailboxes", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  /** Full lowercase address. */
+  address: text("address").notNull().unique(),
+  /** Display name on outgoing mail ("Paul Brie"); empty → bare address. */
+  displayName: text("display_name").default("").notNull(),
+  createdBy: uuid("created_by").references(() => users.id, { onDelete: "set null" }),
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+});
+
+/** Which users may read / send from a mailbox (several for shared ones like support@). */
+export const mailMailboxMembers = pgTable("mail_mailbox_members", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  mailboxId: uuid("mailbox_id").references(() => mailMailboxes.id, { onDelete: "cascade" }).notNull(),
+  userId: uuid("user_id").references(() => users.id, { onDelete: "cascade" }).notNull(),
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+}, (t) => [
+  uniqueIndex("uq_mail_mailbox_members").on(t.mailboxId, t.userId),
+  index("idx_mail_mailbox_members_user").on(t.userId),
+]);
+
+/** One copy of a message in one mailbox. A message to two of our mailboxes is
+ *  stored twice, so each copy has its own read / trash state. */
+export const mailMessages = pgTable("mail_messages", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  /** NULL = catch-all. A deleted mailbox's mail falls back to the catch-all. */
+  mailboxId: uuid("mailbox_id").references(() => mailMailboxes.id, { onDelete: "set null" }),
+  direction: text("direction", { enum: ["in", "out"] }).notNull(),
+  /** Groups a conversation; the id of its first message. */
+  threadId: uuid("thread_id").notNull(),
+  /** Lowercased subject without Re:/Fwd: prefixes; the threading fallback. */
+  threadSubject: text("thread_subject").default("").notNull(),
+  /** RFC 5322 Message-ID, angle brackets included. */
+  messageIdHeader: text("message_id_header"),
+  inReplyTo: text("in_reply_to"),
+  referencesHeader: text("references_header"),
+  fromAddress: text("from_address").notNull(),
+  fromName: text("from_name").default("").notNull(),
+  /** { name, address }[] */
+  toAddresses: jsonb("to_addresses").default([]).notNull(),
+  ccAddresses: jsonb("cc_addresses").default([]).notNull(),
+  /** The address on our domain this copy was delivered to (inbound) or sent from (outbound). */
+  mailboxAddress: text("mailbox_address").notNull(),
+  replyTo: text("reply_to"),
+  subject: text("subject").default("").notNull(),
+  textBody: text("text_body").default("").notNull(),
+  htmlBody: text("html_body"),
+  snippet: text("snippet").default("").notNull(),
+  isRead: boolean("is_read").default(false).notNull(),
+  /** SpamAssassin score from SendGrid's spam check, when enabled. */
+  spamScore: real("spam_score"),
+  /** { spf, dkim } as reported by SendGrid. */
+  authResults: jsonb("auth_results"),
+  status: text("status", { enum: ["received", "sent", "failed"] }).notNull(),
+  error: text("error"),
+  sentByUserId: uuid("sent_by_user_id").references(() => users.id, { onDelete: "set null" }),
+  /** Set when moved to the trash. */
+  deletedAt: timestamp("deleted_at"),
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+}, (t) => [
+  index("idx_mail_messages_mailbox_created").on(t.mailboxId, t.createdAt),
+  index("idx_mail_messages_thread").on(t.threadId),
+  index("idx_mail_messages_msgid").on(t.messageIdHeader),
+]);
+
+/** Attachment metadata; the bytes live in the S3 bucket (BUCKET_*) under storage_key.
+ *  storage_key is NULL when no bucket is configured (metadata only). */
+export const mailAttachments = pgTable("mail_attachments", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  messageId: uuid("message_id").references(() => mailMessages.id, { onDelete: "cascade" }).notNull(),
+  filename: text("filename").notNull(),
+  contentType: text("content_type").notNull(),
+  size: integer("size").notNull(),
+  contentId: text("content_id"),
+  storageKey: text("storage_key"),
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+}, (t) => [
+  index("idx_mail_attachments_message").on(t.messageId),
+]);
+
 export const fileTemplates = pgTable("file_templates", {
   id: uuid("id").defaultRandom().primaryKey(),
   name: text("name").notNull(),

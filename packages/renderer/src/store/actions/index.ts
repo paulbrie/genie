@@ -24,5 +24,6 @@ export * from "./vm-connection";
 export * from "./agents";
 export * from "./server-metrics";
 export * from "./knowledge";
+export * from "./mail";
 export * from "./review-diff";
 export * from "./runpod";

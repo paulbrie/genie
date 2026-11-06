@@ -1,9 +1,11 @@
 "use client";
 
-import { useSubject } from "subjecto/react";
-import { LayoutGrid, FolderKanban, Activity, Container, FileText, ScrollText, MessageCircle, SquareKanban, Settings, Database, Network, Users, Shield, ChefHat, HelpCircle, Boxes, Clock, Cloud, Bot, BookOpen } from "lucide-react";
+import { useEffect } from "react";
+import { useDeepSubject, useSubject } from "subjecto/react";
+import { LayoutGrid, FolderKanban, Activity, Container, FileText, ScrollText, MessageCircle, SquareKanban, Settings, Database, Network, Users, Shield, ChefHat, HelpCircle, Boxes, Clock, Cloud, Bot, BookOpen, Mail } from "lucide-react";
 import type { DockerInfo, NavKey } from "@/store/types";
-import { $activeNav, $auth, $docker, $presenceSessions } from "@/store/subjects";
+import { $activeNav, $auth, $docker, $mail, $presenceSessions } from "@/store/subjects";
+import { loadMailboxes } from "@/store/actions";
 import { cn } from "@/lib/utils";
 import { useNavigate } from "@/lib/navigation";
 import { adminBarNavKeysForRole } from "@/components/ui/superadmin-top-bar";
@@ -18,6 +20,7 @@ const baseNavItems: { key: NavKey; label: string; icon: typeof LayoutGrid }[] = 
   { key: "docs", label: "Docs", icon: FileText },
   { key: "knowledge", label: "Concepts", icon: BookOpen },
   { key: "logs", label: "Logs", icon: ScrollText },
+  { key: "mail", label: "Mail", icon: Mail },
   { key: "chat", label: "Team chat", icon: MessageCircle },
   { key: "history", label: "History", icon: Clock },
   { key: "tracker", label: "Tracker", icon: SquareKanban },
@@ -37,6 +40,13 @@ export function SidebarNav() {
   const [sessions] = useSubject($presenceSessions);
   const { navigateToNav } = useNavigate();
   const uniqueUserCount = new Set(sessions.map(s => s.id)).size;
+  const [mailboxes] = useDeepSubject($mail, "mailboxes");
+  const userId = auth.user?.id;
+  // Mailboxes decide whether Mail shows at all, so fetch them once signed in.
+  useEffect(() => {
+    if (userId) loadMailboxes();
+  }, [userId]);
+  const mailUnread = (mailboxes ?? []).reduce((n, b) => n + b.unread, 0);
   const role = auth.user?.role;
   const isAdmin = role === "admin" || role === "superadmin";
   const isTazcloud = role === "tazcloud";
@@ -45,10 +55,12 @@ export function SidebarNav() {
   // Plain users can't provision/manage VMs, so Clouds is hidden from them
   // entirely (nav + /clouds route — see navAllowedForRole). It stays for the
   // cloud-focused tazcloud role and for admins. Mirror this in routes.ts.
-  const standardUserKeys = new Set<NavKey>(["projects", "agents", "tracker", "chat", "history", "settings"]);
+  const standardUserKeys = new Set<NavKey>(["projects", "agents", "mail", "tracker", "chat", "history", "settings"]);
   const tazcloudKeys = new Set<NavKey>([...standardUserKeys, "clouds"]);
   const isSuperadmin = role === "superadmin";
-  const items = isAdmin
+  // Mail only for users with a mailbox; superadmins always (setup + catch-all).
+  const hasMail = isSuperadmin || (mailboxes ?? []).length > 0;
+  const items = (isAdmin
     ? baseNavItems.filter(
         (item) =>
           !adminBarKeys.has(item.key) &&
@@ -60,7 +72,8 @@ export function SidebarNav() {
           ...baseNavItems.filter((item) => tazcloudKeys.has(item.key)),
           { key: "recipes" as NavKey, label: "Recipes", icon: ChefHat },
         ]
-      : baseNavItems.filter((item) => standardUserKeys.has(item.key));
+      : baseNavItems.filter((item) => standardUserKeys.has(item.key))
+  ).filter((item) => item.key !== "mail" || hasMail);
 
   return (
     <nav className="flex flex-col gap-0.5">
@@ -86,6 +99,9 @@ export function SidebarNav() {
           {label}
           {key === "docker" && docker.daemonRunning && (
             <span className="w-2 h-2 rounded-full bg-green shrink-0" />
+          )}
+          {key === "mail" && mailUnread > 0 && (
+            <span className="ml-auto text-[11px] text-background bg-mauve px-1.5 py-0.5 rounded-full tabular-nums">{mailUnread}</span>
           )}
           {key === "users" && uniqueUserCount > 0 && (
             <span className="ml-auto text-[11px] text-overlay0 bg-surface0 px-1.5 py-0.5 rounded-full tabular-nums">{uniqueUserCount}</span>

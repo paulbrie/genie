@@ -1,0 +1,89 @@
+---
+type: Architecture Concept
+title: Mail (@domain mailboxes)
+description: How Genie hosts real mailboxes on a domain (e.g. @spiridus.sh) while running on Railway, which can't do SMTP — SendGrid on both sides, a path-secret webhook, per-user mailboxes plus a superadmin catch-all, and threading.
+resource: https://github.com/paulbrie/genie/blob/main/packages/manager/src/mail/mail-service.ts
+tags: [mail, email, sendgrid, namecheap, dns, webhook, railway]
+timestamp: 2026-11-06T00:00:00Z
+---
+
+The **Mail** panel gives Genie users real mailboxes on a domain Genie owns
+(first one: `spiridus.sh`). Everything lives in the Manager and its Postgres;
+there is no mail server.
+
+# Why no mail server
+
+Receiving mail means accepting SMTP on **port 25** at the host the domain's MX
+points to. Railway only exposes TCP through a proxy on a random port (MX can't
+name a port), and blocks outbound SMTP on most plans. So **SendGrid does the
+SMTP on both sides** and the Manager only speaks HTTPS:
+
+```
+sender ──SMTP──▶ mx.sendgrid.net ──Inbound Parse POST──▶ /api/mail/inbound/<secret> ──▶ mail_messages
+Mail panel ──WS mail:send──▶ Manager ──SendGrid Mail Send──▶ recipient (DKIM d=<domain>)
+```
+
+# Inbound
+
+- SendGrid Inbound Parse (configured with **send_raw** + spam check) POSTs
+  multipart/form-data per message: the full MIME in `email`, the real
+  recipients in `envelope` (covers Bcc), SPF/DKIM results and a spam score.
+  The default "parsed" mode is accepted too (`mail/mail-inbound.ts`).
+- Inbound Parse can't sign requests, so the **unguessable path secret** (in
+  `global_settings.mail`, rotatable from Setup) is the authentication.
+- MIME is parsed with `postal-mime`. Attachments go to the S3 bucket
+  (`BUCKET_*`, `mail/<messageId>/…`); without a bucket only metadata is kept.
+- Status codes drive SendGrid's retries (up to 3 days): 5xx on a transient
+  failure so the mail comes again, 200 once stored. Re-deliveries are
+  de-duplicated per mailbox by `Message-ID`.
+
+# Mailboxes and access
+
+- `mail_mailboxes` (an address) + `mail_mailbox_members` (who can read and
+  send as it; several users can share `support@`). Only superadmins create
+  mailboxes and assign members.
+- Each envelope recipient on the domain gets **its own copy** in its mailbox
+  (separate read and trash state). `name+tag@` goes to `name@`. Unknown
+  addresses go to the **catch-all** (`mailbox_id NULL`), which only superadmins
+  see. Deleting a mailbox moves its mail to the catch-all.
+- WS: `mail:*` is open to every role at the ACL and scoped in the handler to
+  the caller's mailboxes (superadmins see all). `mail:admin:*` is superadmin at
+  both layers (see [Access Control Layers](/security/access-control.md)).
+- Changes push `mail:changed { mailboxId }` to the mailbox's members plus every
+  superadmin, so open panels and the sidebar's unread badge refresh.
+
+# Threading
+
+A message joins a thread **in the same mailbox** by `References` /
+`In-Reply-To` (Genie sets its own `Message-ID <uuid@domain>` on outgoing mail,
+so replies to it match). Failing that, a subject that starts with `Re:`/`Fwd:`
+joins the latest thread with the same normalized subject and the same
+correspondent from the last 30 days. Anything else starts a new thread.
+
+# Outbound
+
+`sendMail` checks the caller may send as the address (a member of that
+mailbox, or any address on the domain for a superadmin), sends through
+SendGrid with click/open tracking off, and stores a copy with status
+`sent`/`failed`. A failure is surfaced in the composer, not thrown away.
+
+# Domain setup (Mail → Setup)
+
+1. **SendGrid domain authentication** (`automatic_security`): DKIM +
+   return-path CNAMEs, so mail from the domain passes DMARC.
+2. **Namecheap DNS** in one read-modify-write: root MX → `mx.sendgrid.net`, the
+   SendGrid CNAMEs, and `_dmarc` `p=none` when there is no DMARC record. This
+   **replaces any existing root MX and Namecheap email forwarding**.
+3. **Verify** the authentication with SendGrid once DNS propagates.
+4. **Inbound Parse** for the domain → the webhook URL. SendGrid wants the
+   domain authenticated first.
+
+Each step shows live DNS checks; whatever the API key or Namecheap can't do can
+be entered by hand from the listed records.
+
+# Rendering
+
+HTML bodies render in an iframe with `sandbox` (no `allow-scripts`) and a CSP
+that blocks every load except inline styles and `data:` images. Remote images
+(tracking pixels) load only after "Load images". `allow-same-origin` is there
+only so the panel can size the frame; without scripts it grants the mail nothing.

@@ -9,6 +9,21 @@ const SKIP_TYPES = new Set([
   "stats",
 ]);
 
+/** Shrink payloads that carry file bytes before they're stored: mail:send
+ *  attachments are base64 (up to ~20 MB) — keep their name and size only. */
+export function auditPayload(action: string, payload: unknown): unknown {
+  if (action !== "mail:send" || !payload || typeof payload !== "object") return payload;
+  const p = payload as { attachments?: unknown };
+  if (!Array.isArray(p.attachments)) return payload;
+  return {
+    ...p,
+    attachments: p.attachments.map((a: { filename?: unknown; content?: unknown }) => ({
+      filename: a?.filename,
+      bytes: typeof a?.content === "string" ? Math.floor((a.content.length * 3) / 4) : 0,
+    })),
+  };
+}
+
 export async function logAction(
   userId: string | null,
   userName: string | null,
@@ -24,7 +39,7 @@ export async function logAction(
       userId,
       userName,
       action,
-      payload: payload as Record<string, unknown>,
+      payload: auditPayload(action, payload) as Record<string, unknown>,
       ip,
     });
   } catch (err) {

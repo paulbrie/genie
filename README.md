@@ -167,6 +167,7 @@ connection logs and genie-local activity, and the daily backup cron.
 | `projects/` | Project service (membership, visibility) |
 | `security/` | Port scanner + web checks (headers, CORS, cookies, SSL, injection, …) |
 | `notifications/` | SendGrid email service, Slack bot |
+| `mail/` | Mailboxes on the Genie mail domain: SendGrid Inbound Parse webhook, MIME parsing, threading, sending, domain setup |
 | `logging/` | Log ring buffers, monitor, server metrics, audit/analytics/connection logs |
 | `runpod/` | On-demand Kimi GPU pod + idle watcher |
 | `tools/` | Tools exposed to the floating AI assistant |
@@ -596,11 +597,12 @@ userspace WireGuard tunnel (`wireproxy`), which it can launch itself. See
 
 | Variable | Purpose |
 |---|---|
-| `SENDGRID_API_KEY` | All outgoing email (signup alerts, backups, feedback, broadcast emails, genie-notify MCP) |
+| `SENDGRID_API_KEY` | All outgoing email (signup alerts, backups, feedback, broadcast emails, genie-notify MCP, Mail). Mail's Setup also uses it for domain authentication and Inbound Parse, which need those scopes on the key |
 | `BACKUP_EMAIL` | Recipient of the daily backup; also the default sender |
 | `COMMUNICATION_FROM_EMAIL` | Sender for broadcast emails from the admin Communication tab |
 | `SLACK_BOT_TOKEN`, `SLACK_SIGNING_SECRET`, `SLACK_APP_TOKEN` | Slack bot (Bolt, socket mode), `/genie` command |
-| `BUCKET_NAME`, `BUCKET_REGION`, `BUCKET_ACCESS_KEY_ID`, `BUCKET_SECRET_ACCESS_KEY`, `BUCKET_ENDPOINT_URL` | S3-compatible storage behind the genie-storage MCP |
+| `BUCKET_NAME`, `BUCKET_REGION`, `BUCKET_ACCESS_KEY_ID`, `BUCKET_SECRET_ACCESS_KEY`, `BUCKET_ENDPOINT_URL` | S3-compatible storage behind the genie-storage MCP; also holds Mail attachments (`mail/…`). Without it, Mail keeps attachment metadata only |
+| `MAIL_DOMAIN` | Optional seed for the Mail domain (e.g. `spiridus.sh`) until one is saved in Mail → Setup |
 
 ### Manager: testing
 
@@ -632,6 +634,7 @@ a lazy singleton.
 | Identity and orgs | `users`, `organizations`, `org_members`, `teams`, `team_members`, `team_invites`, `org_credentials` |
 | Projects | `projects` (soft delete; holds the VPS instances), `project_members`, `project_teams`, `deploy_logs`, `file_templates`, `vps_git_repos` |
 | Chat and AI | `conversations`, `conversation_members`, `messages`, `chat_session_meta`, `assistant_chat_logs`, `assistant_session_state` (maps to a Claude Code session id for `--resume`), `ai_usage` |
+| Mail | `mail_mailboxes`, `mail_mailbox_members`, `mail_messages`, `mail_attachments` |
 | Content | `docs`, `doc_folders`, `doc_shares`, `knowledge_docs`, `tracker_labels`, `tracker_issues`, `tracker_issue_labels`, `tracker_issue_comments`, `saved_queries` |
 | Catalogs | `recipes`, `claude_plugins`, `agents`, `agent_runs`, `base_image_template_history`, `global_settings` (key/value: provider tokens, the Genie SSH keypair, …) |
 | VMs and infra | `server_credentials`, `vps_stats_tokens`, `vps_sso_keys`, `vps_metric_samples`, `ssh_maxstartups_events`, `ssh_events`, `pty_sessions`, `cloud_vm_aliases`, `cloud_vm_locks`, `security_scans` |
@@ -780,6 +783,7 @@ Every frame is JSON: `{ "type": "namespace:action", "payload": { … } }`.
 | `runpod-handler` | `runpod:start/stop/status` | admin |
 | `local-pty-handler` | `manager-pty:*` (a shell on the manager host itself) | superadmin |
 | `local-fs-handler` | `fs:*` (the manager host's filesystem) | user (ACL) |
+| `mail-handler` | `mail:*` (scoped to the caller's mailboxes), `mail:admin:*` (domain setup, mailboxes) | user / superadmin |
 | `misc-handler` | `settings:*`, `feedback:submit`, `logs:*`, `monitor:set-interval`, `process:kill`, `docker:*`, `compose:*`, `db:saved-queries:*` | mixed |
 
 Among the messages the server pushes: `stats`, `project:list`, `project:log`, `logs:*`,
@@ -803,6 +807,7 @@ The manager also serves plain HTTP on the same port:
 | `/api/vps/stats` | POST | Stats postback from the VM daemon (per-instance Bearer token) |
 | `/api/vps/activity` | POST | genie-local user-activity batches from the VM daemon (per-instance Bearer token); replies `{accepted, duplicates, rejected}` |
 | `/api/vps/mcp/(tracker\|security\|notify\|storage)` | POST | JSON-RPC MCP over REST for the VM's Claude Code (per-instance Bearer token) |
+| `/api/mail/inbound/<secret>` | POST | SendGrid Inbound Parse delivers mail for the Mail domain (multipart; the path secret is the auth). 5xx makes SendGrid retry; re-deliveries are de-duplicated by Message-ID. |
 | `/api/public/doc/:publicKey` | GET | Public doc JSON |
 | `/api/public/invite/:token` | GET | Invite preview |
 | `/api/debug/server-logs?source=errors\|manager\|all&tail=N` | GET | In-memory log buffers. Accepts a superadmin JWT, or `GENIE_DEBUG_SECRET` as a Bearer token or in the `X-Genie-Debug-Key` header. |
@@ -993,6 +998,25 @@ Results are stored in `security_scans`. Admins can also run it as the genie-secu
   TazCloud credentials and SSH keys.
 - **Slack:** `/genie projects|stats|status|containers|processes|logs|exec|run|kill|firewall|ssh|teardown|help`.
 - **Email:** broadcast emails from Admin → Communication, with logs in `email_logs`.
+
+### Mail (@your-domain)
+
+Real mailboxes on a domain you own (e.g. `paul@spiridus.sh`), read and written in the
+**Mail** panel. Railway can't receive SMTP (port 25), so SendGrid handles SMTP on both sides:
+MX points at `mx.sendgrid.net`, SendGrid Inbound Parse posts every message to
+`/api/mail/inbound/<secret>`, and replies go out through SendGrid, DKIM-signed for the domain.
+
+- A superadmin sets the domain in Mail → **Setup** and runs the four steps there: SendGrid
+  domain authentication, DNS at Namecheap (MX, the SendGrid CNAMEs, a `p=none` DMARC record
+  when there is none), verification, and Inbound Parse. Applying DNS replaces the root MX and
+  turns off Namecheap email forwarding.
+- Mailboxes are addresses the superadmin creates and assigns to users, who see only their own.
+  Mail to any other address on the domain lands in the **catch-all** (superadmins only).
+  `name+tag@` goes to `name@`.
+- Conversations are threaded by `References`/`In-Reply-To`, with a fallback on `Re:` subjects
+  from the same correspondent. HTML renders in a sandboxed iframe with no scripts and remote
+  images blocked until you click "Load images".
+- See [`knowledge/mail.md`](knowledge/mail.md) for the design.
 
 ### Knowledge ("Concepts")
 

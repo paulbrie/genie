@@ -13,12 +13,12 @@
     "postinstall": "node -e \"const p=require('path'),fs=require('fs');const d=p.join(p.dirname(require.resolve('node-pty')),'..','prebuilds');if(fs.existsSync(d)){const r=fs.readdirSync(d);r.forEach(a=>{const h=p.join(d,a,'spawn-helper');if(fs.existsSync(h))fs.chmodSync(h,0o755)})}\""
   },
   "dependencies": {
-    "@genie/vps-stats": "*",
     "@ai-sdk/anthropic": "^3.0.0",
     "@ai-sdk/fireworks": "^2.0.40",
     "@ai-sdk/openai-compatible": "^2.0.35",
     "@aws-sdk/client-s3": "^3.1010.0",
     "@aws-sdk/s3-request-presigner": "^3.1010.0",
+    "@genie/vps-stats": "*",
     "@google/generative-ai": "^0.24.1",
     "@sendgrid/mail": "^8.1.6",
     "@slack/bolt": "^4.6.0",
@@ -32,6 +32,7 @@
     "jsonwebtoken": "^9.0.2",
     "node-pty": "^1.1.0",
     "pidusage": "^3.0.2",
+    "postal-mime": "^4.2.0",
     "postgres": "^3.4.5",
     "socks": "^2.8.9",
     "ssh2": "^1.17.0",
