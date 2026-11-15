@@ -80,6 +80,7 @@ import { handleRecipesMessage } from "./handlers/recipes-handler.js";
 import { handleKnowledgeMessage } from "./handlers/knowledge-handler.js";
 import { handleMailMessage } from "./handlers/mail-handler.js";
 import { handleMailInbound, MAIL_INBOUND_PATH_RE } from "./mail/mail-inbound-route.js";
+import { mailboxAudience } from "./mail/mail-service.js";
 
 import { handleClaudePluginsMessage } from "./handlers/claude-plugins-handler.js";
 import { handleSkillsRegistryMessage } from "./handlers/skills-registry-handler.js";
@@ -1339,13 +1340,18 @@ export async function createServer(): Promise<WebSocketServer> {
     // over HTTPS with its per-instance bearer token (no reverse tunnels). The
     // router authenticates and frames JSON-RPC; we inject the manager-side
     // broadcast side effects so it doesn't import this module back.
-    const mcpMatch = req.url?.match(/^\/api\/vps\/mcp\/(tracker|security|notify|storage)$/);
+    const mcpMatch = req.url?.match(/^\/api\/vps\/mcp\/(tracker|security|notify|storage|mail)$/);
     if (mcpMatch) {
       await handleMcpRestRequest(req, res, mcpMatch[1] as McpRestService, {
         broadcastChatMessage: (memberIds, conversationId, message) => {
           broadcastToUsers(memberIds, { type: "chat:message:new", payload: { conversationId, message } });
         },
         onIssueUpdated: () => { broadcastTrackerList().catch(() => { /* noop */ }); },
+        onMailChanged: (mailboxId) => {
+          mailboxAudience(mailboxId)
+            .then((ids) => broadcastToUsers(ids, { type: "mail:changed", payload: { mailboxId } }))
+            .catch(() => { /* noop */ });
+        },
       });
       return;
     }

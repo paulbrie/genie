@@ -602,7 +602,8 @@ userspace WireGuard tunnel (`wireproxy`), which it can launch itself. See
 | `COMMUNICATION_FROM_EMAIL` | Sender for broadcast emails from the admin Communication tab |
 | `SLACK_BOT_TOKEN`, `SLACK_SIGNING_SECRET`, `SLACK_APP_TOKEN` | Slack bot (Bolt, socket mode), `/genie` command |
 | `BUCKET_NAME`, `BUCKET_REGION`, `BUCKET_ACCESS_KEY_ID`, `BUCKET_SECRET_ACCESS_KEY`, `BUCKET_ENDPOINT_URL` | S3-compatible storage behind the genie-storage MCP; also holds Mail attachments (`mail/…`). Without it, Mail keeps attachment metadata only |
-| `MAIL_DOMAIN` | Optional seed for the Mail domain (e.g. `spiridus.sh`) until one is saved in Mail → Setup |
+| `MAIL_DOMAIN` | Optional seed for the Mail domain (e.g. `spiridu.sh`) until one is saved in Mail → Setup |
+| `MAIL_SERVER_SENDS_PER_HOUR`, `MAIL_SERVER_SENDS_PER_DAY`, `MAIL_SERVER_MAX_RECIPIENTS` | What one server may send through genie-mail (defaults 20, 100, 10) |
 
 ### Manager: testing
 
@@ -806,7 +807,7 @@ The manager also serves plain HTTP on the same port:
 | `/code/<projectId>/<instanceId>/…` | any + WS | Reverse proxy to code-server (`127.0.0.1:13337` on the VM) over SSH. An HMAC `?gtoken=` (valid 12 h) is exchanged for a path-scoped HttpOnly cookie. |
 | `/api/vps/stats` | POST | Stats postback from the VM daemon (per-instance Bearer token) |
 | `/api/vps/activity` | POST | genie-local user-activity batches from the VM daemon (per-instance Bearer token); replies `{accepted, duplicates, rejected}` |
-| `/api/vps/mcp/(tracker\|security\|notify\|storage)` | POST | JSON-RPC MCP over REST for the VM's Claude Code (per-instance Bearer token) |
+| `/api/vps/mcp/(tracker\|security\|notify\|storage\|mail)` | POST | JSON-RPC MCP over REST for the VM's Claude Code (per-instance Bearer token) |
 | `/api/mail/inbound/<secret>` | POST | SendGrid Inbound Parse delivers mail for the Mail domain (multipart; the path secret is the auth). 5xx makes SendGrid retry; re-deliveries are de-duplicated by Message-ID. |
 | `/api/public/doc/:publicKey` | GET | Public doc JSON |
 | `/api/public/invite/:token` | GET | Invite preview |
@@ -908,6 +909,7 @@ a per-instance bearer token:
 | `genie-security` | Run and read security scans |
 | `genie-notify` | Send email and chat notifications |
 | `genie-storage` | S3-compatible object storage (put/list/get/delete, presigned URLs) |
+| `genie-mail` | The server's own mailbox on the Genie mail domain (`<project>@<domain>`, made on first use): list, read, wait for, send and reply to mail, within per-server sending limits |
 | `genie-browser` | Drive your Chrome tabs through the extension (see [`docs/MCPD.md`](docs/MCPD.md)) |
 
 ### Agents

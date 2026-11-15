@@ -3,6 +3,7 @@ import { getDb } from "../db/index.js";
 import { orgMembers, projectMembers, projectTeams, projects, teamMembers, teams, users } from "../db/schema.js";
 import { type ProjectDef, type ProjectCommand, type ProcessStatus, type VpsInstance, type VpsInfo, VPS_SSH_USERNAME } from "../types.js";
 import { deleteInstanceToken } from "../vps/stats-token-service.js";
+import { removeServerMailbox } from "../mail/mail-service.js";
 import { canManageProject, canRestartProject } from "./manage-rule.js";
 import { v4 as uuidv4 } from "uuid";
 
@@ -919,6 +920,9 @@ export async function removeVpsInstance(projectId: string, instanceId: string): 
   // Invalidate the instance's MCP/stats bearer token so it can't keep resolving
   // to this project after the server moves elsewhere (cross-project data leak).
   await deleteInstanceToken(projectId, instanceId).catch(() => {});
+  // Its mailbox goes too (the mail stays, in the catch-all): moved elsewhere, the
+  // server gets a new one on its first genie-mail call there.
+  await removeServerMailbox(projectId, instanceId).catch(() => {});
   return patchProject(projectId, { vpsInstances: instances });
 }
 

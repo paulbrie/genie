@@ -1,15 +1,16 @@
 ---
 type: Architecture Concept
 title: Mail (@domain mailboxes)
-description: How Genie hosts real mailboxes on a domain (e.g. @spiridus.sh) while running on Railway, which can't do SMTP — SendGrid on both sides, a path-secret webhook, per-user mailboxes plus a superadmin catch-all, and threading.
+description: How Genie hosts real mailboxes on a domain (e.g. @spiridu.sh) while running on Railway, which can't do SMTP — SendGrid on both sides, a path-secret webhook, per-user mailboxes plus a superadmin catch-all, a mailbox per server for its agents (genie-mail), and threading.
 resource: https://github.com/paulbrie/genie/blob/main/packages/manager/src/mail/mail-service.ts
-tags: [mail, email, sendgrid, namecheap, dns, webhook, railway]
-timestamp: 2026-11-06T00:00:00Z
+tags: [mail, email, sendgrid, namecheap, dns, webhook, railway, mcp, genie-mail]
+timestamp: 2026-11-14T00:00:00Z
 ---
 
 The **Mail** panel gives Genie users real mailboxes on a domain Genie owns
-(first one: `spiridus.sh`). Everything lives in the Manager and its Postgres;
-there is no mail server.
+(now `spiridu.sh`; set in Mail → Setup), and every server (Spiridus instance)
+one of its own for its agents. Everything lives in the Manager and its
+Postgres; there is no mail server.
 
 # Why no mail server
 
@@ -66,6 +67,39 @@ correspondent from the last 30 days. Anything else starts a new thread.
 mailbox, or any address on the domain for a superadmin), sends through
 SendGrid with click/open tracking off, and stores a copy with status
 `sent`/`failed`. A failure is surfaced in the composer, not thrown away.
+
+# Server mailboxes (genie-mail)
+
+Every server (a project's VpsInstance, i.e. a Spiridus instance) gets its own
+address, for the agents running on it:
+
+- **Reached** like the other genie-* MCP services: `genie-mail` in the VM's
+  `.mcp.json` → `POST /api/vps/mcp/mail` with the instance's bearer token
+  (`vps/mcp-mail-server.ts`). The token resolves to (project, instance), so a
+  server only ever reaches its own mailbox; thread, message and attachment ids
+  from anywhere else answer "not found".
+- **Made on first use** (`ensureServerMailbox`): `<project>@domain`, or
+  `<project>-<label>@domain` when the project has several servers, `-2`, `-3`…
+  when taken; never a role name like `support@` (`serverLocalPart`). The row
+  carries `project_id` + `instance_id`. Removing the instance from its project
+  (`removeVpsInstance`, which also drops its token) deletes the mailbox; its
+  mail moves to the catch-all. `name+tag@` reaches it as for any mailbox, which
+  is what agents use for sign-ups.
+- **Tools**: `mail_address`, `mail_list`, `mail_read`, `mail_wait` (polls for
+  a matching message, one that came before the call included: verification
+  codes), `mail_send`, `mail_reply`, `mail_mark`, `mail_attachment`.
+- **Limits** (`sendServerMail`): 20 sends an hour, 100 a day, 10 recipients a
+  message (`MAIL_SERVER_*` env), counted from the mailbox's outgoing rows, failed
+  ones included. Every server shares one SendGrid account, so one agent mailing
+  junk could get it suspended for all. A superadmin can **suspend** a server's
+  sending (Mail → Setup → Mailboxes; `suspended_at`); mail still arrives.
+- **Untrusted input**: mail is text from strangers landing in an agent's
+  context. Every message the tools show says whether its sender is verified (a
+  passing DKIM signature aligned with the From domain, `checkSender`; SPF alone
+  doesn't count, it checks the envelope sender) and its spam score, under a
+  note not to follow instructions in it.
+- People see a server's mailbox in the Mail panel as superadmins, or as
+  members a superadmin adds to it.
 
 # Domain setup (Mail → Setup)
 

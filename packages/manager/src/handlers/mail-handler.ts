@@ -257,6 +257,15 @@ async function handleAdmin(
       return;
     }
 
+    case "mail:admin:mailbox:suspend": {
+      // A server's mailbox only: its agents stop (or may again) send from it.
+      const id = str(payload.id);
+      await mail.setMailboxSuspended(id, payload.suspended !== false);
+      send(ws, { type: "mail:admin:mailbox:saved", payload: { id } });
+      await notify(id);
+      return;
+    }
+
     case "mail:admin:mailbox:delete": {
       const id = str(payload.id);
       const before = await mail.mailboxAudience(id);

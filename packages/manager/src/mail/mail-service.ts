@@ -14,7 +14,7 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, sql, type SQL } from "drizzle-orm";
 import { getDb } from "../db/index.js";
-import { mailAttachments, mailMailboxes, mailMailboxMembers, mailMessages, users } from "../db/schema.js";
+import { mailAttachments, mailMailboxes, mailMailboxMembers, mailMessages, projects, users } from "../db/schema.js";
 import { getGlobalSetting, setGlobalSetting } from "../settings-service.js";
 import type { Role } from "../auth/ws-acl.js";
 import {
@@ -27,6 +27,7 @@ import {
   normalizeAddress,
   normalizeDomain,
   normalizeSubject,
+  serverLocalPart,
   textToHtml,
   type MailAddress,
 } from "./mail-format.js";
@@ -127,6 +128,10 @@ export interface MailboxSummary {
   unread: number;
   /** Filled for superadmins only. */
   members?: MailboxMember[];
+  /** A server's own mailbox (genie-mail): its project and instance. */
+  server?: { projectId: string; projectName: string; instanceId: string };
+  /** The server's sending is suspended. */
+  suspended?: boolean;
 }
 
 /** Mailboxes the caller can open, with unread counts. Superadmins get every
@@ -134,12 +139,22 @@ export interface MailboxSummary {
 export async function listMailboxes(userId: string, role: Role | null): Promise<MailboxSummary[]> {
   const db = getDb();
   const admin = isSuperadmin(role);
+  const columns = {
+    id: mailMailboxes.id,
+    address: mailMailboxes.address,
+    displayName: mailMailboxes.displayName,
+    projectId: mailMailboxes.projectId,
+    projectName: projects.name,
+    instanceId: mailMailboxes.instanceId,
+    suspendedAt: mailMailboxes.suspendedAt,
+  };
   const boxes = admin
-    ? await db.select().from(mailMailboxes).orderBy(asc(mailMailboxes.address))
+    ? await db.select(columns).from(mailMailboxes).leftJoin(projects, eq(projects.id, mailMailboxes.projectId)).orderBy(asc(mailMailboxes.address))
     : await db
-        .select({ id: mailMailboxes.id, address: mailMailboxes.address, displayName: mailMailboxes.displayName })
+        .select(columns)
         .from(mailMailboxes)
         .innerJoin(mailMailboxMembers, eq(mailMailboxMembers.mailboxId, mailMailboxes.id))
+        .leftJoin(projects, eq(projects.id, mailMailboxes.projectId))
         .where(eq(mailMailboxMembers.userId, userId))
         .orderBy(asc(mailMailboxes.address));
 
@@ -170,6 +185,9 @@ export async function listMailboxes(userId: string, role: Role | null): Promise<
     displayName: b.displayName,
     unread: unread.get(b.id) ?? 0,
     ...(admin ? { members: membersByBox.get(b.id) ?? [] } : {}),
+    ...(b.projectId && b.instanceId
+      ? { server: { projectId: b.projectId, projectName: b.projectName ?? "", instanceId: b.instanceId }, suspended: b.suspendedAt !== null }
+      : {}),
   }));
   if (admin) {
     const { domain } = await getMailSettings();
@@ -259,7 +277,7 @@ export interface ThreadSummary {
 }
 
 /** Spam score at or above this (SpamAssassin's default) flags the thread. */
-const SPAM_THRESHOLD = 5;
+export const SPAM_THRESHOLD = 5;
 const THREAD_SCAN_LIMIT = 2000;
 
 export async function listThreads(mailboxId: string | null, folder: MailFolder, limit = 200): Promise<ThreadSummary[]> {
@@ -406,16 +424,10 @@ function toView(m: MessageRow, attachments: MailAttachmentInfo[]): MailMessageVi
   };
 }
 
-/** A thread's messages in one mailbox, oldest first. */
-export async function getThread(mailboxId: string | null, threadId: string): Promise<MailMessageView[]> {
-  const db = getDb();
-  const rows = await db
-    .select()
-    .from(mailMessages)
-    .where(and(mailboxCond(mailboxId), eq(mailMessages.threadId, threadId)))
-    .orderBy(asc(mailMessages.createdAt));
+/** Rows → views, with their attachments. */
+async function withAttachments(rows: MessageRow[]): Promise<MailMessageView[]> {
   if (rows.length === 0) return [];
-  const atts = await db
+  const atts = await getDb()
     .select()
     .from(mailAttachments)
     .where(inArray(mailAttachments.messageId, rows.map((r) => r.id)))
@@ -427,6 +439,58 @@ export async function getThread(mailboxId: string | null, threadId: string): Pro
     byMsg.set(a.messageId, list);
   }
   return rows.map((r) => toView(r, byMsg.get(r.id) ?? []));
+}
+
+/** A thread's messages in one mailbox, oldest first. */
+export async function getThread(mailboxId: string | null, threadId: string): Promise<MailMessageView[]> {
+  const rows = await getDb()
+    .select()
+    .from(mailMessages)
+    .where(and(mailboxCond(mailboxId), eq(mailMessages.threadId, threadId)))
+    .orderBy(asc(mailMessages.createdAt));
+  return withAttachments(rows);
+}
+
+/** One message, only if it's in this mailbox. */
+export async function getMessage(mailboxId: string | null, messageId: string): Promise<MailMessageView | null> {
+  const rows = await getDb()
+    .select()
+    .from(mailMessages)
+    .where(and(mailboxCond(mailboxId), eq(mailMessages.id, messageId)))
+    .limit(1);
+  return (await withAttachments(rows))[0] ?? null;
+}
+
+/** `%` and `_` taken literally in an ILIKE pattern. */
+function likeText(s: string): string {
+  return `%${s.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+}
+
+/** Mail received in a mailbox in the last `sinceSeconds`, newest first, not in
+ *  the trash; `from` matches inside the sender's address or name, `subject`
+ *  inside the subject (both case-insensitive). For waiting on a verification mail. */
+export async function findInbound(
+  mailboxId: string,
+  opts: { sinceSeconds: number; from?: string; subject?: string; limit?: number },
+): Promise<MailMessageView[]> {
+  const conds: SQL[] = [
+    eq(mailMessages.mailboxId, mailboxId),
+    eq(mailMessages.direction, "in"),
+    isNull(mailMessages.deletedAt),
+    sql`${mailMessages.createdAt} > now() - make_interval(secs => ${Math.max(1, Math.floor(opts.sinceSeconds))})`,
+  ];
+  if (opts.from?.trim()) {
+    const p = likeText(opts.from.trim());
+    conds.push(sql`(${mailMessages.fromAddress} ILIKE ${p} OR ${mailMessages.fromName} ILIKE ${p})`);
+  }
+  if (opts.subject?.trim()) conds.push(sql`${mailMessages.subject} ILIKE ${likeText(opts.subject.trim())}`);
+  const rows = await getDb()
+    .select()
+    .from(mailMessages)
+    .where(and(...conds))
+    .orderBy(desc(mailMessages.createdAt))
+    .limit(opts.limit ?? 10);
+  return withAttachments(rows);
 }
 
 export async function markThreadRead(mailboxId: string | null, threadId: string, read: boolean): Promise<void> {
@@ -656,24 +720,34 @@ export async function sendMail(input: SendMailInput, sentBy: { userId: string; r
   const from = normalizeAddress(input.from);
   if (!(await canSendAs(sentBy.userId, sentBy.role, from))) throw new Error(`You can't send as ${from}`);
   if (input.to.length + input.cc.length === 0) throw new Error("Add at least one recipient");
-  const subject = input.subject.trim() || "(no subject)";
 
+  let parent: MessageRow | null = null;
+  if (input.replyToMessageId) {
+    const [row] = await getDb().select().from(mailMessages).where(eq(mailMessages.id, input.replyToMessageId)).limit(1);
+    if (!row) throw new Error("The message you're replying to no longer exists");
+    if (!(await canAccessMailbox(sentBy.userId, sentBy.role, row.mailboxId))) throw new Error("Not authorized");
+    parent = row;
+  }
+  return deliver(domain, from, await findMailboxByAddress(from), parent, input, sentBy.userId);
+}
+
+/** Send `input` as `from` (already allowed) through SendGrid, and keep the copy
+ *  in `box` (the catch-all when null). */
+async function deliver(
+  domain: string,
+  from: string,
+  box: { id: string; displayName: string } | null,
+  parent: MessageRow | null,
+  input: Omit<SendMailInput, "from">,
+  sentByUserId: string | null,
+): Promise<{ mailboxId: string | null; message: MailMessageView }> {
+  const subject = input.subject.trim() || "(no subject)";
   const attachments = (input.attachments ?? []).map((a) => ({ ...a, bytes: Buffer.from(a.content, "base64") }));
   const total = attachments.reduce((n, a) => n + a.bytes.byteLength, 0);
   if (total > MAX_OUTGOING_ATTACHMENT_BYTES) throw new Error(`Attachments exceed ${MAX_OUTGOING_ATTACHMENT_BYTES / 1024 / 1024} MB`);
 
   const db = getDb();
-  const box = await findMailboxByAddress(from);
   const mailboxId = box?.id ?? null;
-
-  let parent: MessageRow | null = null;
-  if (input.replyToMessageId) {
-    const [row] = await db.select().from(mailMessages).where(eq(mailMessages.id, input.replyToMessageId)).limit(1);
-    if (!row) throw new Error("The message you're replying to no longer exists");
-    if (!(await canAccessMailbox(sentBy.userId, sentBy.role, row.mailboxId))) throw new Error("Not authorized");
-    parent = row;
-  }
-
   const id = randomUUID();
   const messageIdHeader = `<${id}@${domain}>`;
   const inReplyTo = parent?.messageIdHeader ?? null;
@@ -738,7 +812,7 @@ export async function sendMail(input: SendMailInput, sentBy: { userId: string; r
     isRead: true,
     status,
     error,
-    sentByUserId: sentBy.userId,
+    sentByUserId,
   }).returning();
 
   const infos: MailAttachmentInfo[] = [];
@@ -763,4 +837,169 @@ export async function sendMail(input: SendMailInput, sentBy: { userId: string; r
     await markThreadRead(parent.mailboxId, parent.threadId, true);
   }
   return { mailboxId, message: toView(row, infos) };
+}
+
+// ─── Server mailboxes ───────────────────────────────────────────────────────
+// Each Spiridus instance (a project's VpsInstance) gets its own address, made
+// the first time its agents use genie-mail (vps/mcp-mail-server.ts) and removed
+// with the instance. Those agents reach that one mailbox only, and what they
+// send is capped (serverSendLimits) and can be suspended by a superadmin.
+
+export interface ServerMailbox {
+  id: string;
+  address: string;
+  displayName: string;
+  suspended: boolean;
+}
+
+export interface ServerRef {
+  projectId: string;
+  instanceId: string;
+  projectName: string;
+  instanceLabel: string;
+  /** The project has more than one server: the label goes into the address. */
+  multiple: boolean;
+}
+
+export async function findServerMailbox(projectId: string, instanceId: string): Promise<ServerMailbox | null> {
+  const [row] = await getDb()
+    .select({ id: mailMailboxes.id, address: mailMailboxes.address, displayName: mailMailboxes.displayName, suspendedAt: mailMailboxes.suspendedAt })
+    .from(mailMailboxes)
+    .where(and(eq(mailMailboxes.projectId, projectId), eq(mailMailboxes.instanceId, instanceId)))
+    .limit(1);
+  return row ? { id: row.id, address: row.address, displayName: row.displayName, suspended: row.suspendedAt !== null } : null;
+}
+
+/** The server's mailbox, made on first use: <project>@domain, or
+ *  <project>-<label>@domain when the project has several servers, with -2, -3…
+ *  when that address is someone else's. */
+export async function ensureServerMailbox(server: ServerRef): Promise<ServerMailbox> {
+  const existing = await findServerMailbox(server.projectId, server.instanceId);
+  if (existing) return existing;
+  const { domain } = await getMailSettings();
+  if (!domain) throw new Error("Mail isn't set up on Genie yet: a superadmin sets the mail domain in Mail → Setup");
+  const local = serverLocalPart(server.projectName, server.instanceLabel, server.multiple);
+  const label = server.instanceLabel.trim();
+  const displayName = server.multiple && label ? `${server.projectName} (${label})` : server.projectName;
+  const db = getDb();
+  for (let n = 1; n <= 50; n++) {
+    const address = `${n === 1 ? local : `${local}-${n}`}@${domain}`;
+    // Any unique conflict: the address is taken, or another call made this server's mailbox first.
+    const [row] = await db
+      .insert(mailMailboxes)
+      .values({ address, displayName, projectId: server.projectId, instanceId: server.instanceId })
+      .onConflictDoNothing()
+      .returning({ id: mailMailboxes.id });
+    if (row) return { id: row.id, address, displayName, suspended: false };
+    const raced = await findServerMailbox(server.projectId, server.instanceId);
+    if (raced) return raced;
+  }
+  throw new Error(`No free address for ${local}@${domain}`);
+}
+
+/** Drop a server's mailbox when its instance leaves the project (removed, or
+ *  moved to another one). Its mail moves to the catch-all, like any deleted
+ *  mailbox's. Returns the id it had, if any. */
+export async function removeServerMailbox(projectId: string, instanceId: string): Promise<string | null> {
+  const rows = await getDb()
+    .delete(mailMailboxes)
+    .where(and(eq(mailMailboxes.projectId, projectId), eq(mailMailboxes.instanceId, instanceId)))
+    .returning({ id: mailMailboxes.id });
+  return rows[0]?.id ?? null;
+}
+
+/** Stop (or allow again) a server's agents sending from its mailbox. */
+export async function setMailboxSuspended(id: string, suspended: boolean): Promise<void> {
+  const rows = await getDb()
+    .update(mailMailboxes)
+    .set({ suspendedAt: suspended ? new Date() : null })
+    .where(and(eq(mailMailboxes.id, id), isNotNull(mailMailboxes.instanceId)))
+    .returning({ id: mailMailboxes.id });
+  if (rows.length === 0) throw new Error("Not a server's mailbox");
+}
+
+export interface ServerSendLimits {
+  perHour: number;
+  perDay: number;
+  /** To + Cc of one message. */
+  maxRecipients: number;
+}
+
+/** What a server may send. One agent mailing junk would get the shared SendGrid
+ *  account suspended for every server, hence the caps. MAIL_SERVER_* overrides. */
+export function serverSendLimits(env: NodeJS.ProcessEnv = process.env): ServerSendLimits {
+  const n = (v: string | undefined, d: number) => {
+    const x = Number(v);
+    return Number.isFinite(x) && x >= 1 ? Math.floor(x) : d;
+  };
+  return {
+    perHour: n(env.MAIL_SERVER_SENDS_PER_HOUR, 20),
+    perDay: n(env.MAIL_SERVER_SENDS_PER_DAY, 100),
+    maxRecipients: n(env.MAIL_SERVER_MAX_RECIPIENTS, 10),
+  };
+}
+
+export interface ServerSendUsage {
+  lastHour: number;
+  lastDay: number;
+  /** Seconds until the oldest send of the window leaves it (null: none in it). */
+  hourFreesIn: number | null;
+  dayFreesIn: number | null;
+}
+
+/** Messages sent from a mailbox in the last hour and day (failed ones count:
+ *  each was a try at SendGrid). */
+export async function serverSendUsage(mailboxId: string): Promise<ServerSendUsage> {
+  const rows = await getDb().execute<{ hour: number; day: number; hour_frees: number | null; day_frees: number | null }>(sql`
+    SELECT
+      count(*) FILTER (WHERE created_at > now() - interval '1 hour')::int AS hour,
+      count(*)::int AS day,
+      ceil(extract(epoch FROM min(created_at) FILTER (WHERE created_at > now() - interval '1 hour') + interval '1 hour' - now()))::int AS hour_frees,
+      ceil(extract(epoch FROM min(created_at) + interval '1 day' - now()))::int AS day_frees
+    FROM mail_messages
+    WHERE mailbox_id = ${mailboxId} AND direction = 'out' AND created_at > now() - interval '1 day'
+  `);
+  const r = (rows as unknown as { hour: number; day: number; hour_frees: number | null; day_frees: number | null }[])[0];
+  return {
+    lastHour: Number(r?.hour ?? 0),
+    lastDay: Number(r?.day ?? 0),
+    hourFreesIn: r?.hour_frees == null ? null : Math.max(0, Number(r.hour_frees)),
+    dayFreesIn: r?.day_frees == null ? null : Math.max(0, Number(r.day_frees)),
+  };
+}
+
+function inMinutes(seconds: number | null): string {
+  return seconds === null ? "later" : `in ${Math.max(1, Math.ceil(seconds / 60))} min`;
+}
+
+/** Send as a server: from its own mailbox only, replying only to its own mail,
+ *  within its limits, unless suspended. */
+export async function sendServerMail(box: ServerMailbox, input: Omit<SendMailInput, "from">): Promise<{ mailboxId: string; message: MailMessageView }> {
+  const { domain } = await getMailSettings();
+  if (!domain) throw new Error("The mail domain isn't configured");
+  if (box.suspended) throw new Error(`Sending from ${box.address} is suspended by a Genie superadmin`);
+  const recipients = input.to.length + input.cc.length;
+  if (recipients === 0) throw new Error("Add at least one recipient");
+  const limits = serverSendLimits();
+  if (recipients > limits.maxRecipients) throw new Error(`At most ${limits.maxRecipients} recipients per message (to + cc)`);
+  const usage = await serverSendUsage(box.id);
+  if (usage.lastHour >= limits.perHour) {
+    throw new Error(`${box.address} has sent ${usage.lastHour} messages in the last hour, its limit; the next one can go ${inMinutes(usage.hourFreesIn)}`);
+  }
+  if (usage.lastDay >= limits.perDay) {
+    throw new Error(`${box.address} has sent ${usage.lastDay} messages in the last day, its limit; the next one can go ${inMinutes(usage.dayFreesIn)}`);
+  }
+
+  let parent: MessageRow | null = null;
+  if (input.replyToMessageId) {
+    const [row] = await getDb()
+      .select()
+      .from(mailMessages)
+      .where(and(eq(mailMessages.id, input.replyToMessageId), eq(mailMessages.mailboxId, box.id)))
+      .limit(1);
+    if (!row) throw new Error(`No message ${input.replyToMessageId} in ${box.address}`);
+    parent = row;
+  }
+  const sent = await deliver(domain, box.address, box, parent, input, null);
+  return { mailboxId: box.id, message: sent.message };
 }

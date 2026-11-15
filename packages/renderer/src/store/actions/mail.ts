@@ -264,3 +264,9 @@ export function updateMailMailbox(id: string, patch: { displayName?: string; mem
 export function deleteMailMailbox(id: string): void {
   wsSend("mail:admin:mailbox:delete", { id });
 }
+
+/** A server's mailbox: stop (or allow again) its agents sending from it. */
+export function suspendMailMailbox(id: string, suspended: boolean): void {
+  $mail.getValue().adminError = null;
+  wsSend("mail:admin:mailbox:suspend", { id, suspended });
+}

@@ -42,6 +42,7 @@ const BOOT_MIGRATIONS: { id: string; run: () => Promise<void> }[] = [
   { id: "vps_activity_events", run: migrateVpsActivityEvents },
   { id: "vps_sso_keys", run: migrateVpsSsoKeys },
   { id: "mail", run: migrateMail },
+  { id: "mail_instances", run: migrateMailInstances },
 ];
 
 async function tableExists(tableName: string): Promise<boolean> {
@@ -667,6 +668,16 @@ export async function migrateMail(): Promise<void> {
     created_at TIMESTAMP DEFAULT NOW() NOT NULL
   )`);
   await db.execute(sql`CREATE INDEX IF NOT EXISTS idx_mail_attachments_message ON mail_attachments(message_id)`);
+}
+
+/** Server mailboxes: a mailbox can belong to one Spiridus instance (project +
+ *  instance id), and a superadmin can suspend its sending. Idempotent. */
+export async function migrateMailInstances(): Promise<void> {
+  const db = getDb();
+  await db.execute(sql`ALTER TABLE mail_mailboxes ADD COLUMN IF NOT EXISTS project_id UUID REFERENCES projects(id) ON DELETE CASCADE`);
+  await db.execute(sql`ALTER TABLE mail_mailboxes ADD COLUMN IF NOT EXISTS instance_id TEXT`);
+  await db.execute(sql`ALTER TABLE mail_mailboxes ADD COLUMN IF NOT EXISTS suspended_at TIMESTAMP`);
+  await db.execute(sql`CREATE UNIQUE INDEX IF NOT EXISTS uq_mail_mailboxes_instance ON mail_mailboxes(project_id, instance_id)`);
 }
 
 /** Base image template edit history. Idempotent. */

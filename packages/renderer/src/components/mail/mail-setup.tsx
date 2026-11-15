@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { Check, Copy, RefreshCw, Trash2, X } from "lucide-react";
+import { Check, Copy, RefreshCw, Server, Trash2, X } from "lucide-react";
 import { useDeepSubjectAll } from "@/lib/hooks";
 import { $mail } from "@/store/subjects";
 import {
@@ -11,6 +11,7 @@ import {
   rotateMailInboundSecret,
   runMailSetupStep,
   saveMailDomain,
+  suspendMailMailbox,
   updateMailMailbox,
   type MailSetupStep,
 } from "@/store/actions";
@@ -79,7 +80,15 @@ function MailboxRow({ box, users }: { box: MailboxSummary; users: MailUser[] }) 
   const memberIds = (box.members ?? []).map((m) => m.userId);
   return (
     <tr className="border-b border-surface0 align-top">
-      <td className="py-2 pr-3 text-md text-text whitespace-nowrap">{box.address}</td>
+      <td className="py-2 pr-3 text-md text-text whitespace-nowrap">
+        {box.address}
+        {box.server && (
+          <div className="flex items-center gap-1 text-xs text-overlay0 mt-0.5" title="This server's own mailbox: its agents read and send mail through genie-mail">
+            <Server size={11} /> server of {box.server.projectName || "a deleted project"}
+            {box.suspended && <span className="text-red"> · sending suspended</span>}
+          </div>
+        )}
+      </td>
       <td className="py-2 pr-3">
         <input
           className={cn(inputClass, "w-44 py-0.5")}
@@ -92,7 +101,18 @@ function MailboxRow({ box, users }: { box: MailboxSummary; users: MailUser[] }) 
       <td className="py-2 pr-3">
         <MemberPicker users={users} value={memberIds} onChange={(ids) => box.id && updateMailMailbox(box.id, { memberIds: ids })} />
       </td>
-      <td className="py-2 text-right">
+      <td className="py-2 text-right whitespace-nowrap">
+        {box.server && box.id && (
+          <Button
+            variant="ghost"
+            size="sm"
+            className="mr-2"
+            title={box.suspended ? "Let the server's agents send from this address again" : "Stop the server's agents sending from this address (mail still arrives)"}
+            onClick={() => box.id && suspendMailMailbox(box.id, !box.suspended)}
+          >
+            {box.suspended ? "Resume sending" : "Suspend sending"}
+          </Button>
+        )}
         <button
           className="text-overlay0 hover:text-red bg-transparent border-none cursor-pointer"
           title="Delete mailbox (its mail moves to the catch-all)"
@@ -241,6 +261,7 @@ export function MailSetup() {
             <h3 className="text-lg font-semibold text-text m-0 mb-1">Mailboxes</h3>
             <p className="text-md text-overlay0 mt-0 mb-2">
               Members see the mailbox in Mail and can send as it. Mail to any other @{setup.domain} address goes to the catch-all (superadmins). Plus-addresses (name+tag@) go to the base mailbox.
+              Each server gets its own mailbox (named after its project) the first time its agents use genie-mail; it goes when the server leaves its project.
             </p>
             <table className="w-full border-collapse mb-3">
               <tbody>

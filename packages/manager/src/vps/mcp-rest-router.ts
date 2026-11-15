@@ -18,10 +18,11 @@ import { handleTrackerRequest } from "./mcp-tracker-server.js";
 import { handleSecurityMcpRequest } from "./mcp-security-server.js";
 import { handleNotifyMcpRequest } from "./mcp-notify-server.js";
 import { handleStorageMcpRequest } from "./mcp-storage-server.js";
+import { handleMailMcpRequest } from "./mcp-mail-server.js";
 
 /** The genie-* services served over REST. Mirrors MCP_REST_SERVICES in
  *  mcp-config-merge.ts (the set written into the VM's .mcp.json). */
-export type McpRestService = "tracker" | "security" | "notify" | "storage";
+export type McpRestService = "tracker" | "security" | "notify" | "storage" | "mail";
 
 /** Manager-side side effects the handlers need, injected to avoid importing
  *  ws-server here (which would form an import cycle). */
@@ -30,6 +31,8 @@ export interface McpRestDeps {
   broadcastChatMessage: (memberIds: string[], conversationId: string, message: unknown) => void;
   /** Nudge connected clients to refresh the tracker list after an issue change. */
   onIssueUpdated: () => void;
+  /** A mailbox changed (genie-mail): refresh the Mail panels that show it. */
+  onMailChanged: (mailboxId: string) => void;
 }
 
 /**
@@ -75,7 +78,34 @@ function dispatch(
       return handleTrackerRequest(projectId, parsed, { onIssueUpdated: deps.onIssueUpdated });
     case "storage":
       return handleStorageMcpRequest2(parsed, projectId, instanceId);
+    case "mail":
+      return handleMailMcpRequest2(parsed, projectId, instanceId, deps);
   }
+}
+
+/** Mail needs the project's name and the instance's label, which name the
+ *  server's mailbox when it's made. */
+async function handleMailMcpRequest2(
+  parsed: JsonRpcRequest,
+  projectId: string,
+  instanceId: string,
+  deps: McpRestDeps,
+): Promise<object | null> {
+  const project = await projectService.getById(projectId);
+  const instance = project?.vpsInstances.find((v) => v.id === instanceId);
+  if (!project || !instance) {
+    return jsonRpcError(parsed.id, -32000, "VPS instance not found for this token");
+  }
+  return handleMailMcpRequest(parsed, {
+    server: {
+      projectId,
+      instanceId,
+      projectName: project.name,
+      instanceLabel: instance.label ?? "",
+      multiple: project.vpsInstances.length > 1,
+    },
+    onMailChanged: deps.onMailChanged,
+  });
 }
 
 /** Storage needs an SSH session back into the VM (for screenshots + reading

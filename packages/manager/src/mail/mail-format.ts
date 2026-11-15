@@ -130,3 +130,56 @@ export function safeFilename(name: string): string {
   const cleaned = name.replace(/[^\w.\-]+/g, "_").replace(/^[._]+/, "").replace(/_+$/, "");
   return (cleaned || "attachment").slice(0, 120);
 }
+
+export interface SenderCheck {
+  /** The From address is really the sender's. */
+  verified: boolean;
+  /** "DKIM pass for gmail.com", or why it isn't verified. */
+  detail: string;
+}
+
+/** Is the From address really the sender's? SendGrid reports DKIM as
+ *  "{@gmail.com : pass, @sendgrid.info : pass}". A passing signature from the
+ *  From domain, or a parent or sub-domain of it (DMARC's relaxed alignment),
+ *  proves it. SPF alone doesn't: it checks the envelope sender, not From. */
+export function checkSender(fromAddress: string, auth: { spf: string | null; dkim: string | null } | null): SenderCheck {
+  const from = addressDomain(fromAddress);
+  const signatures = [...(auth?.dkim ?? "").matchAll(/@([a-z0-9.-]+)\s*:\s*([a-z]+)/gi)]
+    .map((m) => ({ domain: m[1].toLowerCase().replace(/\.$/, ""), result: m[2].toLowerCase() }));
+  const aligned = (d: string) => !!from && (d === from || from.endsWith(`.${d}`) || d.endsWith(`.${from}`));
+  const pass = signatures.find((s) => s.result === "pass" && aligned(s.domain));
+  if (pass) return { verified: true, detail: `DKIM pass for ${pass.domain}` };
+  const signedBy = signatures.filter((s) => s.result === "pass").map((s) => s.domain);
+  const why = signedBy.length > 0
+    ? `signed by ${signedBy.join(", ")}, not by ${from || "the From domain"}`
+    : `no DKIM signature from ${from || "the From domain"}`;
+  return { verified: false, detail: `${why}; SPF ${auth?.spf?.trim().toLowerCase() || "none"}` };
+}
+
+/** Local parts kept for people and the domain's own roles, never given to a server. */
+const RESERVED_LOCAL_PARTS = new Set([
+  "abuse", "admin", "administrator", "billing", "contact", "hello", "help", "hostmaster", "info",
+  "mailer-daemon", "no-reply", "noreply", "postmaster", "root", "sales", "security", "support", "team", "webmaster",
+]);
+
+/** Lowercase ASCII slug for an address: "Shop Front V2" → "shop-front-v2". */
+export function addressSlug(s: string, max = 30): string {
+  return s
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, max)
+    .replace(/-+$/, "");
+}
+
+/** The local part a server's mailbox gets: its project's name, plus the
+ *  instance's label when the project has more than one server ("shop-staging").
+ *  The caller adds -2, -3… when the address is taken. */
+export function serverLocalPart(projectName: string, instanceLabel: string, withLabel: boolean): string {
+  const base = addressSlug(projectName) || "server";
+  const label = withLabel ? addressSlug(instanceLabel) : "";
+  const local = label && label !== base ? `${base}-${label}` : base;
+  return RESERVED_LOCAL_PARTS.has(local) ? `${local}-server` : local;
+}

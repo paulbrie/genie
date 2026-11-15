@@ -22,6 +22,10 @@ export interface MailboxSummary {
   unread: number;
   /** Superadmins only. */
   members?: MailboxMember[];
+  /** A server's own mailbox (genie-mail): its project and instance. */
+  server?: { projectId: string; projectName: string; instanceId: string };
+  /** The server's sending is suspended. */
+  suspended?: boolean;
 }
 
 export interface MailThreadSummary {

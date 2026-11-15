@@ -501,8 +501,16 @@ export const mailMailboxes = pgTable("mail_mailboxes", {
   /** Display name on outgoing mail ("Paul Brie"); empty → bare address. */
   displayName: text("display_name").default("").notNull(),
   createdBy: uuid("created_by").references(() => users.id, { onDelete: "set null" }),
+  /** A server's own mailbox (one per Spiridus instance, made on its first genie-mail
+   *  call): the project and VpsInstance.id it belongs to. NULL for people's mailboxes. */
+  projectId: uuid("project_id").references(() => projects.id, { onDelete: "cascade" }),
+  instanceId: text("instance_id"),
+  /** Set by a superadmin: the server's agents can't send from it until resumed. */
+  suspendedAt: timestamp("suspended_at"),
   createdAt: timestamp("created_at").defaultNow().notNull(),
-});
+}, (t) => [
+  uniqueIndex("uq_mail_mailboxes_instance").on(t.projectId, t.instanceId),
+]);
 
 /** Which users may read / send from a mailbox (several for shared ones like support@). */
 export const mailMailboxMembers = pgTable("mail_mailbox_members", {

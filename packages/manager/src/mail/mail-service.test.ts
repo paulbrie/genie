@@ -1,8 +1,8 @@
 // Mail service against the test DB: routing to mailboxes / catch-all,
 // de-duplication, threading, access, and the outgoing copy. SendGrid is mocked.
-import { describe, it, expect, beforeAll, beforeEach, vi } from "vitest";
+import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from "vitest";
 import { isTestDbAvailable, setupTestDb, truncateAllTables } from "../test-helpers/db.js";
-import { makeUser } from "../test-helpers/fixtures.js";
+import { makeProject, makeUser } from "../test-helpers/fixtures.js";
 import type { ParsedInbound } from "./mail-inbound.js";
 
 const { sgSend } = vi.hoisted(() => ({ sgSend: vi.fn(async (_msg: unknown) => [{ statusCode: 202 }]) }));
@@ -154,5 +154,123 @@ describe.skipIf(!isTestDbAvailable())("mail-service", () => {
     await mail.ingestInbound(inbound());
     await mail.deleteMailbox(paulBox);
     expect(await mail.listThreads(null, "inbox")).toHaveLength(1);
+  });
+});
+
+describe.skipIf(!isTestDbAvailable())("mail-service: server mailboxes", () => {
+  let projectId: string;
+  let adminId: string;
+  const ref = (over: Partial<mail.ServerRef> = {}): mail.ServerRef => ({
+    projectId,
+    instanceId: "inst-1",
+    projectName: "Shop Front",
+    instanceLabel: "production",
+    multiple: false,
+    ...over,
+  });
+  const to = [{ name: "", address: "a@b.co" }];
+
+  beforeAll(async () => {
+    await setupTestDb();
+  });
+
+  beforeEach(async () => {
+    await truncateAllTables();
+    sgSend.mockClear();
+    process.env.SENDGRID_API_KEY = "SG.test";
+    await mail.setMailDomain("spiridus.sh");
+    adminId = (await makeUser({ role: "superadmin" })).id;
+    projectId = (await makeProject({ name: "Shop Front" })).id;
+  });
+
+  afterEach(() => {
+    delete process.env.MAIL_SERVER_SENDS_PER_HOUR;
+    delete process.env.MAIL_SERVER_MAX_RECIPIENTS;
+  });
+
+  it("makes one mailbox per server, named after its project", async () => {
+    const box = await mail.ensureServerMailbox(ref());
+    expect(box).toMatchObject({ address: "shop-front@spiridus.sh", displayName: "Shop Front", suspended: false });
+    expect(await mail.ensureServerMailbox(ref())).toEqual(box);
+
+    // A project's second server has its label in the name; a taken name gets a number.
+    expect(await mail.ensureServerMailbox(ref({ instanceId: "inst-2", instanceLabel: "Staging", multiple: true }))).toMatchObject({
+      address: "shop-front-staging@spiridus.sh",
+      displayName: "Shop Front (Staging)",
+    });
+    const twin = (await makeProject({ name: "Shop Front" })).id;
+    expect((await mail.ensureServerMailbox(ref({ projectId: twin }))).address).toBe("shop-front-2@spiridus.sh");
+
+    // Two first calls at once agree on one mailbox.
+    const [a, b] = await Promise.all([mail.ensureServerMailbox(ref({ instanceId: "inst-3" })), mail.ensureServerMailbox(ref({ instanceId: "inst-3" }))]);
+    expect(a).toEqual(b);
+
+    const listed = (await mail.listMailboxes(adminId, "superadmin")).find((m) => m.id === box.id);
+    expect(listed).toMatchObject({ server: { projectId, projectName: "Shop Front", instanceId: "inst-1" }, suspended: false });
+  });
+
+  it("delivers mail for the server's address, +tags included, to its mailbox", async () => {
+    const box = await mail.ensureServerMailbox(ref());
+    await mail.ingestInbound(inbound({ envelopeTo: ["shop-front+signup@spiridus.sh"] }));
+    expect(await mail.listThreads(box.id, "inbox")).toHaveLength(1);
+  });
+
+  it("sends from the server's own address only, within its limits", async () => {
+    process.env.MAIL_SERVER_SENDS_PER_HOUR = "2";
+    process.env.MAIL_SERVER_MAX_RECIPIENTS = "2";
+    const box = await mail.ensureServerMailbox(ref());
+
+    const { message } = await mail.sendServerMail(box, { to, cc: [], subject: "Hi", text: "x" });
+    expect(message).toMatchObject({ fromAddress: "shop-front@spiridus.sh", mailboxId: box.id, status: "sent" });
+    expect(sgSend.mock.calls[0][0]).toMatchObject({ from: { email: "shop-front@spiridus.sh", name: "Shop Front" } });
+
+    const three = ["a@b.co", "c@d.co", "e@f.co"].map((address) => ({ name: "", address }));
+    await expect(mail.sendServerMail(box, { to: three, cc: [], subject: "x", text: "x" })).rejects.toThrow("At most 2 recipients");
+
+    await mail.sendServerMail(box, { to, cc: [], subject: "2", text: "x" });
+    await expect(mail.sendServerMail(box, { to, cc: [], subject: "3", text: "x" })).rejects.toThrow(/sent 2 messages in the last hour.*in \d+ min/);
+    expect(sgSend).toHaveBeenCalledTimes(2);
+    const usage = await mail.serverSendUsage(box.id);
+    expect(usage).toMatchObject({ lastHour: 2, lastDay: 2 });
+    expect(usage.hourFreesIn).toBeGreaterThan(3500);
+  });
+
+  it("replies only within its own mailbox, and stops when suspended", async () => {
+    const box = await mail.ensureServerMailbox(ref());
+    const { stored: [mine] } = await mail.ingestInbound(inbound({ envelopeTo: ["shop-front@spiridus.sh"] }));
+    const { stored: [elsewhere] } = await mail.ingestInbound(inbound({ envelopeTo: ["nobody@spiridus.sh"] }));
+
+    await expect(mail.sendServerMail(box, { to, cc: [], subject: "x", text: "x", replyToMessageId: elsewhere.messageId })).rejects.toThrow("No message");
+    const { message } = await mail.sendServerMail(box, { to, cc: [], subject: "Re: Hello", text: "x", replyToMessageId: mine.messageId });
+    expect(message.threadId).toBe(mine.messageId);
+
+    await mail.setMailboxSuspended(box.id, true);
+    const suspended = await mail.ensureServerMailbox(ref());
+    expect(suspended.suspended).toBe(true);
+    await expect(mail.sendServerMail(suspended, { to, cc: [], subject: "x", text: "x" })).rejects.toThrow("suspended");
+    await mail.setMailboxSuspended(box.id, false);
+    expect((await mail.ensureServerMailbox(ref())).suspended).toBe(false);
+
+    // People's mailboxes have no server to suspend.
+    const paul = await mail.createMailbox({ address: "paul" }, adminId);
+    await expect(mail.setMailboxSuspended(paul, true)).rejects.toThrow("Not a server's mailbox");
+  });
+
+  it("finds recent mail by sender and subject, and goes with its server", async () => {
+    const box = await mail.ensureServerMailbox(ref());
+    const rcpt = { envelopeTo: ["shop-front@spiridus.sh"] };
+    await mail.ingestInbound(inbound({ ...rcpt, from: { name: "GitHub", address: "noreply@github.com" }, subject: "[GitHub] Verify your email_address" }));
+    await mail.ingestInbound(inbound({ ...rcpt, subject: "Verify your emailXaddress" }));
+    await mail.ingestInbound(inbound({ ...rcpt, subject: "Lunch?" }));
+
+    expect((await mail.findInbound(box.id, { sinceSeconds: 600, from: "github" })).map((m) => m.subject)).toEqual(["[GitHub] Verify your email_address"]);
+    // LIKE wildcards are taken literally.
+    expect(await mail.findInbound(box.id, { sinceSeconds: 600, subject: "email_address" })).toHaveLength(1);
+    expect(await mail.findInbound(box.id, { sinceSeconds: 600, subject: "%" })).toHaveLength(0);
+    expect(await mail.findInbound(box.id, { sinceSeconds: 600 })).toHaveLength(3);
+
+    expect(await mail.removeServerMailbox(projectId, "inst-1")).toBe(box.id);
+    expect(await mail.findServerMailbox(projectId, "inst-1")).toBeNull();
+    expect(await mail.listThreads(null, "inbox")).toHaveLength(3);
   });
 });

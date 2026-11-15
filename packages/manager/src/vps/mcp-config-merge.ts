@@ -8,7 +8,7 @@
 import { ensureInstanceToken } from "./stats-token-service.js";
 
 /** The genie-* MCP services exposed over REST. */
-export const MCP_REST_SERVICES = ["tracker", "security", "notify", "storage"] as const;
+export const MCP_REST_SERVICES = ["tracker", "security", "notify", "storage", "mail"] as const;
 
 /** Public API host of the manager, reachable from any VM. */
 const DEFAULT_PUBLIC_MANAGER_URL = "https://api.genie.teleporthq.ai";

@@ -1,5 +1,8 @@
 # Genie Knowledge Bundle — Update Log
 
+## 2026-11-14
+* **Update**: [Mail](/mail.md) — server mailboxes: every Spiridus instance gets its own address, made on its first genie-mail call (`/api/vps/mcp/mail`), with sending limits, suspension, and sender verification shown to agents.
+
 ## 2026-11-06
 * **Creation**: Added [Mail](/mail.md) — @domain mailboxes without a mail server: SendGrid Inbound Parse → path-secret webhook, SendGrid sending, mailboxes + catch-all, threading, Namecheap DNS setup.
 
