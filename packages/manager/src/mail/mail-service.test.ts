@@ -256,6 +256,31 @@ describe.skipIf(!isTestDbAvailable())("mail-service: server mailboxes", () => {
     await expect(mail.setMailboxSuspended(paul, true)).rejects.toThrow("Not a server's mailbox");
   });
 
+  it("renames a mailbox: its mail stays, the old address goes to the catch-all, a server keeps the new name", async () => {
+    const box = await mail.ensureServerMailbox(ref());
+    const { stored: [before] } = await mail.ingestInbound(inbound({ envelopeTo: ["shop-front@spiridus.sh"] }));
+    const paul = await mail.createMailbox({ address: "paul" }, adminId);
+
+    await expect(mail.updateMailbox(box.id, { address: "paul" })).rejects.toThrow("paul@spiridus.sh already exists");
+    await expect(mail.updateMailbox(box.id, { address: "shop+x" })).rejects.toThrow("can't contain '+'");
+    await expect(mail.updateMailbox(box.id, { address: "shop@other.com" })).rejects.toThrow("must be on @spiridus.sh");
+    await expect(mail.updateMailbox(box.id, { address: "not valid" })).rejects.toThrow("Invalid address");
+    // The same address, bare or full, is no change.
+    await mail.updateMailbox(paul, { address: "Paul" });
+    await mail.updateMailbox(paul, { address: "paul@spiridus.sh" });
+
+    await mail.updateMailbox(box.id, { address: "Shop" });
+    expect(await mail.ensureServerMailbox(ref())).toMatchObject({ id: box.id, address: "shop@spiridus.sh" });
+    expect((await mail.getThread(box.id, before.messageId)).map((m) => m.id)).toEqual([before.messageId]);
+
+    await mail.ingestInbound(inbound({ envelopeTo: ["shop+news@spiridus.sh"] }));
+    await mail.ingestInbound(inbound({ envelopeTo: ["shop-front@spiridus.sh"] }));
+    expect(await mail.listThreads(box.id, "inbox")).toHaveLength(2);
+    expect(await mail.listThreads(null, "inbox")).toHaveLength(1);
+    const { message } = await mail.sendServerMail(await mail.ensureServerMailbox(ref()), { to, cc: [], subject: "x", text: "x" });
+    expect(message.fromAddress).toBe("shop@spiridus.sh");
+  });
+
   it("finds recent mail by sender and subject, and goes with its server", async () => {
     const box = await mail.ensureServerMailbox(ref());
     const rcpt = { envelopeTo: ["shop-front@spiridus.sh"] };

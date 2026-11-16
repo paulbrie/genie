@@ -210,18 +210,24 @@ async function setMembers(mailboxId: string, memberIds: string[]): Promise<void>
   if (ids.length > 0) await db.insert(mailMailboxMembers).values(ids.map((userId) => ({ mailboxId, userId })));
 }
 
-export async function createMailbox(input: { address: string; displayName?: string; memberIds?: string[] }, createdBy: string): Promise<string> {
+/** A free mailbox address from what a superadmin typed ("paul" or
+ *  "paul@<domain>"): on the domain, valid, no "+", not some mailbox's already. */
+async function freeMailboxAddress(input: string): Promise<string> {
   const { domain } = await getMailSettings();
   if (!domain) throw new Error("Set the mail domain first");
-  let address = normalizeAddress(input.address);
+  let address = normalizeAddress(input);
   if (!address.includes("@")) address = `${address}@${domain}`;
-  if (!isValidAddress(address)) throw new Error(`Invalid address: ${input.address}`);
+  if (!isValidAddress(address)) throw new Error(`Invalid address: ${input}`);
   if (addressDomain(address) !== domain) throw new Error(`Mailboxes must be on @${domain}`);
   if (address.split("@")[0].includes("+")) throw new Error("Addresses can't contain '+' (plus-addressing is routed to the base mailbox)");
-  const db = getDb();
-  const [existing] = await db.select({ id: mailMailboxes.id }).from(mailMailboxes).where(eq(mailMailboxes.address, address)).limit(1);
+  const [existing] = await getDb().select({ id: mailMailboxes.id }).from(mailMailboxes).where(eq(mailMailboxes.address, address)).limit(1);
   if (existing) throw new Error(`${address} already exists`);
-  const [row] = await db
+  return address;
+}
+
+export async function createMailbox(input: { address: string; displayName?: string; memberIds?: string[] }, createdBy: string): Promise<string> {
+  const address = await freeMailboxAddress(input.address);
+  const [row] = await getDb()
     .insert(mailMailboxes)
     .values({ address, displayName: (input.displayName ?? "").trim(), createdBy })
     .returning({ id: mailMailboxes.id });
@@ -229,10 +235,19 @@ export async function createMailbox(input: { address: string; displayName?: stri
   return row.id;
 }
 
-export async function updateMailbox(id: string, patch: { displayName?: string; memberIds?: string[] }): Promise<void> {
+/** Change a mailbox's display name, members or address. A new address keeps the
+ *  mailbox's mail and threads (and a server's mailbox stays its server's); mail
+ *  to the old one goes to the catch-all from then on. */
+export async function updateMailbox(id: string, patch: { displayName?: string; memberIds?: string[]; address?: string }): Promise<void> {
   const db = getDb();
-  const [box] = await db.select({ id: mailMailboxes.id }).from(mailMailboxes).where(eq(mailMailboxes.id, id)).limit(1);
+  const [box] = await db.select({ id: mailMailboxes.id, address: mailMailboxes.address }).from(mailMailboxes).where(eq(mailMailboxes.id, id)).limit(1);
   if (!box) throw new Error("Mailbox not found");
+  if (patch.address !== undefined) {
+    const typed = normalizeAddress(patch.address);
+    if (typed !== box.address && typed !== box.address.split("@")[0]) {
+      await db.update(mailMailboxes).set({ address: await freeMailboxAddress(patch.address) }).where(eq(mailMailboxes.id, id));
+    }
+  }
   if (patch.displayName !== undefined) {
     await db.update(mailMailboxes).set({ displayName: patch.displayName.trim() }).where(eq(mailMailboxes.id, id));
   }

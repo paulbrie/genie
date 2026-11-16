@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { Check, Copy, RefreshCw, Server, Trash2, X } from "lucide-react";
+import { Check, Copy, Pencil, RefreshCw, Server, Trash2, X } from "lucide-react";
 import { useDeepSubjectAll } from "@/lib/hooks";
 import { $mail } from "@/store/subjects";
 import {
@@ -74,14 +74,65 @@ function MemberPicker({ users, value, onChange }: { users: MailUser[]; value: st
   );
 }
 
-function MailboxRow({ box, users }: { box: MailboxSummary; users: MailUser[] }) {
+/** A mailbox's address, renamed in place: the pencil (or a double-click) edits
+ *  the name before the @, Enter keeps it (once confirmed), Escape leaves it. */
+function MailboxAddress({ box, domain }: { box: MailboxSummary; domain: string }) {
+  const local = box.address.split("@")[0];
+  const [editing, setEditing] = useState(false);
+  const [value, setValue] = useState(local);
+
+  function start() {
+    setValue(local);
+    setEditing(true);
+  }
+
+  function save() {
+    setEditing(false);
+    const next = value.trim().toLowerCase().replace(new RegExp(`@${domain.replace(/\./g, "\\.")}$`), "");
+    if (!box.id || !next || next === local) return;
+    const address = `${next}@${domain}`;
+    const old = box.server ? `Its agents send from ${address} from now on; mail` : "Mail";
+    if (window.confirm(`Rename ${box.address} to ${address}?\n\n${old} to ${box.address} goes to the catch-all from now on, unless another mailbox takes that name.`)) {
+      updateMailMailbox(box.id, { address: next });
+    }
+  }
+
+  if (editing) {
+    return (
+      <div className="flex items-center">
+        <input
+          autoFocus
+          className={cn(inputClass, "w-36 py-0.5 rounded-r-none")}
+          value={value}
+          onChange={(e) => setValue(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") save();
+            else if (e.key === "Escape") setEditing(false);
+          }}
+          onBlur={() => setEditing(false)}
+        />
+        <span className="px-2 py-0.5 text-md text-overlay0 bg-surface0 border border-l-0 border-surface0 rounded-r">@{domain}</span>
+      </div>
+    );
+  }
+  return (
+    <span className="inline-flex items-center gap-1.5" onDoubleClick={start}>
+      {box.address}
+      <button className="text-overlay0 hover:text-text bg-transparent border-none cursor-pointer p-0" title="Rename" onClick={start}>
+        <Pencil size={12} />
+      </button>
+    </span>
+  );
+}
+
+function MailboxRow({ box, users, domain }: { box: MailboxSummary; users: MailUser[]; domain: string }) {
   const [name, setName] = useState(box.displayName);
   useEffect(() => setName(box.displayName), [box.displayName]);
   const memberIds = (box.members ?? []).map((m) => m.userId);
   return (
     <tr className="border-b border-surface0 align-top">
       <td className="py-2 pr-3 text-md text-text whitespace-nowrap">
-        {box.address}
+        <MailboxAddress box={box} domain={domain} />
         {box.server && (
           <div className="flex items-center gap-1 text-xs text-overlay0 mt-0.5" title="This server's own mailbox: its agents read and send mail through genie-mail">
             <Server size={11} /> server of {box.server.projectName || "a deleted project"}
@@ -265,7 +316,7 @@ export function MailSetup() {
             </p>
             <table className="w-full border-collapse mb-3">
               <tbody>
-                {realBoxes.map((b) => <MailboxRow key={b.id} box={b} users={users} />)}
+                {realBoxes.map((b) => <MailboxRow key={b.id} box={b} users={users} domain={setup.domain} />)}
                 {realBoxes.length === 0 && (
                   <tr><td className="py-2 text-md text-overlay0">No mailboxes yet.</td></tr>
                 )}

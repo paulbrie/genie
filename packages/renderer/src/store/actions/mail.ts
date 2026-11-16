@@ -256,7 +256,7 @@ export function createMailMailbox(input: { address: string; displayName: string;
   wsSend("mail:admin:mailbox:create", input);
 }
 
-export function updateMailMailbox(id: string, patch: { displayName?: string; memberIds?: string[] }): void {
+export function updateMailMailbox(id: string, patch: { displayName?: string; memberIds?: string[]; address?: string }): void {
   $mail.getValue().adminError = null;
   wsSend("mail:admin:mailbox:update", { id, ...patch });
 }

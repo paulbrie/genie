@@ -12,6 +12,7 @@ const svc = vi.hoisted(() => ({
   markThreadRead: vi.fn(async () => {}),
   mailboxAudience: vi.fn(async () => ["u", "sa"]),
   createMailbox: vi.fn(async () => "new-box"),
+  updateMailbox: vi.fn(async () => {}),
   getAttachmentDownload: vi.fn(async () => ({ mailboxId: "theirs", resolve: async () => "https://signed" })),
   sendMail: vi.fn(async () => ({ mailboxId: "mine", message: { id: "m1" } })),
 }));
@@ -90,6 +91,15 @@ describe("handleMailMessage", () => {
     expect(svc.createMailbox).not.toHaveBeenCalled();
     await ask("superadmin", "mail:admin:mailbox:create", { address: "x", memberIds: ["u", 3] });
     expect(svc.createMailbox).toHaveBeenCalledWith({ address: "x", displayName: "", memberIds: ["u"] }, "u");
+  });
+
+  it("renames a mailbox for a superadmin, and tells its audience", async () => {
+    await ask("admin", "mail:admin:mailbox:update", { id: "box", address: "shop" });
+    expect(svc.updateMailbox).not.toHaveBeenCalled();
+    await ask("superadmin", "mail:admin:mailbox:update", { id: "box", address: "shop" });
+    expect(svc.updateMailbox).toHaveBeenCalledWith("box", { displayName: undefined, memberIds: undefined, address: "shop" });
+    expect(sent).toContainEqual({ type: "mail:admin:mailbox:saved", payload: { id: "box" } });
+    expect(pushed.at(-1)).toEqual({ userIds: ["u", "sa"], message: { type: "mail:changed", payload: { mailboxId: "box" } } });
   });
 });
 

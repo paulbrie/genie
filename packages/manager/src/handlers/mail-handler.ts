@@ -250,6 +250,7 @@ async function handleAdmin(
       await mail.updateMailbox(id, {
         displayName: typeof payload.displayName === "string" ? payload.displayName : undefined,
         memberIds: Array.isArray(payload.memberIds) ? payload.memberIds.filter((x): x is string => typeof x === "string") : undefined,
+        address: typeof payload.address === "string" ? payload.address : undefined,
       });
       send(ws, { type: "mail:admin:mailbox:saved", payload: { id } });
       const after = await mail.mailboxAudience(id);

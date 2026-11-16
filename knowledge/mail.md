@@ -47,6 +47,10 @@ Mail panel ──WS mail:send──▶ Manager ──SendGrid Mail Send──▶
   (separate read and trash state). `name+tag@` goes to `name@`. Unknown
   addresses go to the **catch-all** (`mailbox_id NULL`), which only superadmins
   see. Deleting a mailbox moves its mail to the catch-all.
+- A superadmin can **rename** a mailbox (Setup → Mailboxes, the pencil or a
+  double-click on the address): its mail, threads and members stay, a server's
+  mailbox stays its server's, and mail to the old address goes to the
+  catch-all from then on. Messages keep the address they were delivered to.
 - WS: `mail:*` is open to every role at the ACL and scoped in the handler to
   the caller's mailboxes (superadmins see all). `mail:admin:*` is superadmin at
   both layers (see [Access Control Layers](/security/access-control.md)).
