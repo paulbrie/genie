@@ -1,0 +1,6 @@
+# VM improvements
+
+- use zram for improving memory
+- block Next.js from using all the memory
+- what is an X server?
+
