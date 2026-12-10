@@ -2263,14 +2263,28 @@ if [ -f /opt/project/admin/package.json ] && sudo test -d /opt/project/.git; the
   sudo systemctl restart admin.service
   sudo systemctl restart genie-stats.service 2>/dev/null || true
   sudo systemctl reload nginx 2>/dev/null || true
+  # code-server at /vscode/ (the admin's "VS Code" link): boxes installed while
+  # this recipe passed INSTALL_CODE_SERVER=0 have none, and install.sh never
+  # runs again here. deploy/code-server.sh is idempotent: a box that has it
+  # (this recipe's or the 'VS Code (code-server)' recipe's) keeps it, a running
+  # code-server is not restarted, and the nginx route is added only when missing.
+  if [ -f /opt/project/deploy/code-server.sh ]; then
+    log "code-server at /vscode/ (deploy/code-server.sh)..."
+    sudo bash /opt/project/deploy/code-server.sh 2>&1 | sed 's/\\x1b\\[[0-9;]*m//g; s/^/  /' \\
+      || log "WARNING: deploy/code-server.sh failed — the admin's VS Code link may give 404 (rerun: sudo /opt/project/deploy/code-server.sh)."
+  fi
 else
   # ---- Fresh install --------------------------------------------------------
   # Pass through only the values the user actually provided — install.sh has
   # sane defaults (generates ADMIN_PASSWORD, placeholder GENIE_VPS_TOKEN).
-  # INSTALL_CODE_SERVER=0: the dedicated 'VS Code (code-server)' recipe owns
-  # code-server.service (127.0.0.1:13337 + managed password); install.sh's
-  # variant would fight it over the same unit name.
-  ENV_ARGS=(SOURCE_DIR="$SRC" INSTALL_CODE_SERVER=0)
+  # code-server comes with it (INSTALL_CODE_SERVER=1, install.sh's default):
+  # deploy/code-server.sh writes code-server.service on 127.0.0.1:13337, the
+  # unit and port the 'VS Code (code-server)' recipe uses too, so that recipe
+  # then finds it INSTALLED and leaves it alone; the admin's "VS Code" link
+  # (/vscode/, behind the admin login) works from the first boot. Boxes
+  # installed with INSTALL_CODE_SERVER=0 (how this recipe ran until 2026-12)
+  # get it from the upgrade path below.
+  ENV_ARGS=(SOURCE_DIR="$SRC")
   if [ -n "\${PUBLIC_HOST:-}" ]; then ENV_ARGS+=(PUBLIC_HOST="$PUBLIC_HOST"); fi
   if [ -n "\${ADMIN_PASSWORD:-}" ]; then ENV_ARGS+=(ADMIN_PASSWORD="$ADMIN_PASSWORD"); fi
   if [ -n "\${GENIE_VPS_TOKEN:-}" ]; then ENV_ARGS+=(GENIE_VPS_TOKEN="$GENIE_VPS_TOKEN"); fi
