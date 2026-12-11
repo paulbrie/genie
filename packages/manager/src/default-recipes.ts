@@ -2268,6 +2268,16 @@ if [ -f /opt/project/admin/package.json ] && sudo test -d /opt/project/.git; the
   # runs again here. deploy/code-server.sh is idempotent: a box that has it
   # (this recipe's or the 'VS Code (code-server)' recipe's) keeps it, a running
   # code-server is not restarted, and the nginx route is added only when missing.
+  # The admin's privileged helpers, as install.sh installs them (admin-ctl for the deploy and dev controls,
+  # ft-nginx-reload for the nginx reload after an app's port is set; the sudoers file names both): refreshed from
+  # the pulled tree, since install.sh doesn't run here and boxes installed before 2026-12 miss ft-nginx-reload.
+  if [ -f /opt/project/admin/ops/ft-nginx-reload ]; then
+    log "Privileged helpers (admin-ctl, ft-nginx-reload, sudoers)..."
+    sudo install -o root -g root -m 0755 /opt/project/admin/ops/admin-ctl /usr/local/bin/admin-ctl
+    sudo install -o root -g root -m 0755 /opt/project/admin/ops/ft-nginx-reload /usr/local/bin/ft-nginx-reload
+    sudo install -o root -g root -m 0440 /opt/project/admin/ops/admin-supervisor.sudoers /etc/sudoers.d/admin-supervisor
+    sudo visudo -cf /etc/sudoers.d/admin-supervisor > /dev/null || { sudo rm -f /etc/sudoers.d/admin-supervisor; log "WARNING: the sudoers file failed validation and was removed: the admin's deploy and nginx controls are off."; }
+  fi
   if [ -f /opt/project/deploy/code-server.sh ]; then
     log "code-server at /vscode/ (deploy/code-server.sh)..."
     sudo bash /opt/project/deploy/code-server.sh 2>&1 | sed 's/\\x1b\\[[0-9;]*m//g; s/^/  /' \\
