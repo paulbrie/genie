@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 
-import fs from "node:fs";
 import { collectStats } from "./collect.js";
 import { createActivityShipper, readActivityConfig } from "./activity-shipper.js";
+import { createSampleSink, type SampleSink } from "./sample-output.js";
 import type { StatsOutboundMessage } from "./types.js";
 
 /** NDJSON log written by the on-VM systemd unit (Genie Standard Setup). */
@@ -21,14 +21,6 @@ function parseArgv(argv: string[]): { intervalMs: number; outputPath: string | n
     }
   }
   return { intervalMs, outputPath };
-}
-
-function emit(msg: StatsOutboundMessage, outputPath: string | null): void {
-  const line = JSON.stringify(msg) + "\n";
-  process.stdout.write(line);
-  if (outputPath) {
-    fs.appendFileSync(outputPath, line);
-  }
 }
 
 /**
@@ -84,18 +76,14 @@ async function postback(cfg: PostbackConfig, msg: StatsOutboundMessage): Promise
 
 async function main(): Promise<void> {
   const { intervalMs, outputPath } = parseArgv(process.argv.slice(2));
-  if (outputPath) {
-    try {
-      fs.writeFileSync(outputPath, "");
-    } catch {
-      // RuntimeDirectory may not exist yet; append will fail loudly if so.
-    }
-  }
-
   const postbackCfg = readPostbackConfig();
   if (postbackCfg) {
     process.stderr.write(`[genie-stats-daemon] postback enabled → ${postbackCfg.url}\n`);
   }
+
+  // Samples go to the output file (bounded, replaced atomically) and/or the
+  // postback; stdout (the journal) only for a plain run with neither.
+  const sink: SampleSink = createSampleSink({ outputPath, toStdout: !outputPath && !postbackCfg });
 
   // Opt-in activity shipper (genie-local user activity spool): its own loop,
   // so a slow or failing upload never delays or breaks stats collection.
@@ -120,7 +108,7 @@ async function main(): Promise<void> {
     prevDropCheckSec = dropCheckSec;
 
     const msg: StatsOutboundMessage = { type: "stats", ts: Date.now(), stats };
-    emit(msg, outputPath);
+    sink.write(JSON.stringify(msg) + "\n");
     if (postbackCfg) await postback(postbackCfg, msg);
 
     await new Promise((r) => setTimeout(r, intervalMs));

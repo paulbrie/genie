@@ -38,6 +38,15 @@ into a Genie-ready VPS. The Manager applies it as root over SSH; once it reports
   `genie`, the sshd values and port owners stay empty, and the sync says so.
   The daemon logs one line to the journal when `sshd -T` fails or `ss` shows
   sockets without an owner.
+  Its samples go to `/run/genie/stats.jsonl` (tmpfs) as the last three only: each
+  tick writes `stats.jsonl.tmp` and renames it over the file, so a reader (the
+  admin's `stats.ts` and `stats-history.mjs` read the last parseable line) sees the
+  old or the new file whole, and the size stays near 25 KB, across restarts too
+  (a restart no longer empties it). Nothing is appended and nothing is on stdout
+  (so not in the journal) when `--output` or the postback is used; a plain run
+  with neither still prints the samples. A failed write is logged once and the
+  loop goes on. Anything that held the file open or tailed it by descriptor would
+  stop seeing updates after a rename; nothing known does.
 
 # Schema
 
