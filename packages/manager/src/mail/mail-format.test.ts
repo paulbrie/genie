@@ -2,7 +2,6 @@ import { describe, it, expect } from "vitest";
 import {
   addressSlug,
   buildReferences,
-  checkSender,
   extractMessageIds,
   htmlToText,
   makeSnippet,
@@ -71,26 +70,6 @@ describe("text helpers", () => {
     expect(normalizeDomain(" @Spiridus.SH. ")).toBe("spiridus.sh");
     expect(normalizeDomain("not a domain")).toBeNull();
     expect(safeFilename("../../etc/pass wd.txt")).toBe("etc_pass_wd.txt");
-  });
-});
-
-describe("checkSender", () => {
-  it("verifies a From address by a passing DKIM signature from its domain", () => {
-    expect(checkSender("alice@gmail.com", { spf: "pass", dkim: "{@gmail.com : pass}" })).toEqual({ verified: true, detail: "DKIM pass for gmail.com" });
-    // DMARC's relaxed alignment: a sub-domain or the parent domain signs.
-    expect(checkSender("bob@mail.example.com", { spf: "pass", dkim: "{@example.com : pass}" }).verified).toBe(true);
-    expect(checkSender("bob@example.com", { spf: null, dkim: "{@bounce.example.com : pass, @sendgrid.info : pass}" }).verified).toBe(true);
-  });
-
-  it("doesn't take SPF, someone else's signature, or a look-alike domain as proof", () => {
-    expect(checkSender("ceo@bank.com", { spf: "pass", dkim: null })).toEqual({ verified: false, detail: "no DKIM signature from bank.com; SPF pass" });
-    expect(checkSender("ceo@bank.com", { spf: "softfail", dkim: "{@mailer.net : pass}" })).toEqual({
-      verified: false,
-      detail: "signed by mailer.net, not by bank.com; SPF softfail",
-    });
-    expect(checkSender("ceo@evil-bank.com", { spf: "pass", dkim: "{@bank.com : pass}" }).verified).toBe(false);
-    expect(checkSender("ceo@bank.com", { spf: "pass", dkim: "{@bank.com : fail}" }).verified).toBe(false);
-    expect(checkSender("ceo@bank.com", null)).toEqual({ verified: false, detail: "no DKIM signature from bank.com; SPF none" });
   });
 });
 

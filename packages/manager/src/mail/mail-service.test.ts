@@ -26,6 +26,9 @@ function inbound(over: Partial<ParsedInbound> = {}): ParsedInbound {
     spamScore: 0.1,
     auth: { spf: "pass", dkim: "pass" },
     attachments: [],
+    raw: null,
+    headers: [],
+    envelopeFrom: null,
     ...over,
   };
 }

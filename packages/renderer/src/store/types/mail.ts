@@ -68,11 +68,23 @@ export interface MailMessage {
   isRead: boolean;
   spamScore: number | null;
   authResults: { spf: string | null; dkim: string | null } | null;
+  /** The manager's sender check (mail/mail-verify.ts); null on mail from before it. */
+  verdict: MailVerdict | null;
   status: "received" | "sent" | "failed";
   error: string | null;
   deleted: boolean;
   createdAt: string;
   attachments: MailAttachment[];
+}
+
+/** The fields of the manager's sender verdict the panel reads. */
+export interface MailVerdict {
+  verified: boolean;
+  code: string;
+  reason: string;
+  /** The From domain, when its signature proves it; null otherwise. */
+  domain: string | null;
+  automatic: boolean;
 }
 
 export interface MailDnsRecord {

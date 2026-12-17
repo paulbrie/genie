@@ -76,7 +76,10 @@ function AttachmentChip({ a }: { a: MailAttachment }) {
 function MessageCard({ m, last }: { m: MailMessage; last: boolean }) {
   const who = m.direction === "in" ? (m.fromName ? `${m.fromName} <${m.fromAddress}>` : m.fromAddress) : `${m.fromName || "Me"} <${m.fromAddress}>`;
   const recipients = [...m.to, ...m.cc].map((a) => a.name || a.address).join(", ");
-  const authFailed = m.direction === "in" && m.authResults && m.authResults.spf && !/pass/i.test(m.authResults.spf) && !/pass/i.test(m.authResults.dkim ?? "");
+  // The manager's sender check warns when the From address isn't proven; mail from before it has SendGrid's summary only.
+  const unproven = m.direction === "in" && (m.verdict
+    ? (m.verdict.domain ? null : m.verdict.reason)
+    : m.authResults && m.authResults.spf && !/pass/i.test(m.authResults.spf) && !/pass/i.test(m.authResults.dkim ?? "") ? `SPF ${m.authResults.spf}` : null);
   return (
     <div className="rounded-lg border border-surface0 bg-mantle p-4">
       <div className="flex items-start justify-between gap-3 mb-3">
@@ -92,8 +95,8 @@ function MessageCard({ m, last }: { m: MailMessage; last: boolean }) {
       {(m.spamScore ?? 0) >= 5 && (
         <div className="flex items-center gap-1.5 text-md text-yellow mb-2"><ShieldAlert size={14} /> Likely spam (score {m.spamScore?.toFixed(1)})</div>
       )}
-      {authFailed && (
-        <div className="flex items-center gap-1.5 text-xs text-yellow mb-2"><ShieldAlert size={13} /> Sender not verified (SPF {m.authResults?.spf}) — be careful with links.</div>
+      {unproven && (
+        <div className="flex items-center gap-1.5 text-xs text-yellow mb-2"><ShieldAlert size={13} /> Sender not verified ({unproven}) — be careful with links.</div>
       )}
       <MailMessageBody html={m.html} text={m.text} />
       {m.attachments.length > 0 && (

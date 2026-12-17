@@ -43,6 +43,7 @@ const BOOT_MIGRATIONS: { id: string; run: () => Promise<void> }[] = [
   { id: "vps_sso_keys", run: migrateVpsSsoKeys },
   { id: "mail", run: migrateMail },
   { id: "mail_instances", run: migrateMailInstances },
+  { id: "mail_verdict", run: migrateMailVerdict },
 ];
 
 async function tableExists(tableName: string): Promise<boolean> {
@@ -678,6 +679,17 @@ export async function migrateMailInstances(): Promise<void> {
   await db.execute(sql`ALTER TABLE mail_mailboxes ADD COLUMN IF NOT EXISTS instance_id TEXT`);
   await db.execute(sql`ALTER TABLE mail_mailboxes ADD COLUMN IF NOT EXISTS suspended_at TIMESTAMP`);
   await db.execute(sql`CREATE UNIQUE INDEX IF NOT EXISTS uq_mail_mailboxes_instance ON mail_mailboxes(project_id, instance_id)`);
+}
+
+/** The manager's own sender check stored with each received message, and
+ *  ready_at, set once a message's attachments are in. Additive: mail from
+ *  before has no verdict (not verified) and is ready as it is. Idempotent. */
+export async function migrateMailVerdict(): Promise<void> {
+  const db = getDb();
+  await db.execute(sql`ALTER TABLE mail_messages ADD COLUMN IF NOT EXISTS verdict JSONB`);
+  await db.execute(sql`ALTER TABLE mail_messages ADD COLUMN IF NOT EXISTS ready_at TIMESTAMPTZ`);
+  await db.execute(sql`UPDATE mail_messages SET ready_at = created_at WHERE ready_at IS NULL AND verdict IS NULL`);
+  await db.execute(sql`CREATE INDEX IF NOT EXISTS idx_mail_messages_verdict_signature ON mail_messages ((verdict->>'signature'))`);
 }
 
 /** Base image template edit history. Idempotent. */

@@ -24,7 +24,7 @@ function msg(over: Partial<MailMessage> = {}): MailMessage {
     to: [{ name: "", address: "paul@spiridus.sh" }, { name: "", address: "bob@example.com" }],
     cc: [{ name: "", address: "carol@example.com" }],
     mailboxAddress: "paul@spiridus.sh", replyTo: null, subject: "Hello", text: "line 1\nline 2",
-    html: null, isRead: true, spamScore: null, authResults: null, status: "received", error: null,
+    html: null, isRead: true, spamScore: null, authResults: null, verdict: null, status: "received", error: null,
     deleted: false, createdAt: "2026-11-06T10:00:00.000Z", attachments: [],
     ...over,
   };

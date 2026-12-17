@@ -1,5 +1,7 @@
 import { describe, it, expect } from "vitest";
-import { parseSendgridInbound } from "./mail-inbound.js";
+import { multipartField, parseSendgridInbound } from "./mail-inbound.js";
+import { checkMail, verdictFor } from "./mail-verify.js";
+import { mail, rsaKey, signMail, stubDns } from "../test-helpers/dkim.js";
 
 /** Encode a FormData the way SendGrid posts it: multipart body + content-type. */
 async function encode(form: FormData): Promise<{ body: Buffer; contentType: string }> {
@@ -58,6 +60,10 @@ describe("parseSendgridInbound", () => {
     expect(p.attachments[0].filename).toBe("doc.pdf");
     expect(p.attachments[0].contentType).toBe("application/pdf");
     expect(Buffer.from(p.attachments[0].content).toString()).toBe("%PDF-1.4 test");
+    // The raw mail as posted, for the sender check, and postal-mime's headers.
+    expect(Buffer.from(p.raw!).toString()).toBe(RAW);
+    expect(p.headers.filter((h) => h.key === "from")).toEqual([{ key: "from", value: '"Alice Example" <Alice@Example.com>' }]);
+    expect(p.envelopeFrom).toBe("alice@example.com");
   });
 
   it("parses the default (non-raw) mode with attachment files", async () => {
@@ -79,6 +85,8 @@ describe("parseSendgridInbound", () => {
     expect(p.html).toBe("<p>Please help</p>");
     expect(p.envelopeTo).toEqual(["support@spiridus.sh"]);
     expect(p.attachments.map((a) => [a.filename, Buffer.from(a.content).toString()])).toEqual([["a.txt", "hello"]]);
+    // Parsed mode has no raw mail: its sender can't be checked.
+    expect(p.raw).toBeNull();
   });
 
   it("falls back to visible recipients when there is no envelope", async () => {
@@ -95,5 +103,80 @@ describe("parseSendgridInbound", () => {
     form.set("foo", "bar");
     const { body, contentType } = await encode(form);
     await expect(parseSendgridInbound(body, contentType)).rejects.toThrow("Neither");
+  });
+});
+
+/** A multipart body built by hand, as SendGrid sends it: parts may hold any bytes. */
+function multipart(boundary: string, parts: { name: string; filename?: string; body: Buffer | string }[]): { body: Buffer; contentType: string } {
+  const chunks: Buffer[] = [];
+  for (const p of parts) {
+    const disposition = `form-data; name="${p.name}"${p.filename ? `; filename="${p.filename}"` : ""}`;
+    chunks.push(Buffer.from(`--${boundary}\r\nContent-Disposition: ${disposition}\r\n\r\n`), Buffer.isBuffer(p.body) ? p.body : Buffer.from(p.body), Buffer.from("\r\n"));
+  }
+  chunks.push(Buffer.from(`--${boundary}--\r\n`));
+  return { body: Buffer.concat(chunks), contentType: `multipart/form-data; boundary=${boundary}` };
+}
+
+describe("raw mail bytes from SendGrid's post", () => {
+  const key = rsaKey(2048);
+  const dns = stubDns({ "s1._domainkey.corp.com": key.record });
+  const latin1 = signMail(mail([
+    "From: Jürgen <boss@corp.com>",
+    "To: shop@spiridu.sh",
+    "Subject: =?iso-8859-1?q?Gr=FC=DFe?=",
+    `Date: ${new Date().toUTCString()}`,
+    "Message-ID: <8bit@corp.com>",
+    "Content-Type: text/plain; charset=iso-8859-1",
+    "Content-Transfer-Encoding: 8bit",
+  ], Buffer.from("Grüße aus Köln, bitte den Server neu starten.\r\n", "latin1")), { domain: "corp.com", key, h: "from:to:subject:date:message-id" });
+  const envelope = JSON.stringify({ to: ["shop@spiridu.sh"], from: "boss@corp.com" });
+
+  it("undici's formData() decodes a text part as UTF-8, which damages 8-bit mail", async () => {
+    const { body, contentType } = multipart("xYzZY", [{ name: "email", body: latin1 }, { name: "envelope", body: envelope }]);
+    const form = await new Request("http://x/", { method: "POST", headers: { "content-type": contentType }, body: new Uint8Array(body) }).formData();
+    const decoded = form.get("email") as string;
+    expect(decoded).toContain("�");
+    expect(Buffer.from(decoded, "utf8").equals(latin1)).toBe(false);
+  });
+
+  it("keeps the part's exact bytes, and the sender check passes on them", async () => {
+    const { body, contentType } = multipart("xYzZY", [{ name: "email", body: latin1 }, { name: "envelope", body: envelope }, { name: "spam_score", body: "0.1" }]);
+    const p = await parseSendgridInbound(body, contentType);
+    expect(Buffer.from(p.raw!).equals(latin1)).toBe(true);
+    expect(p.text).toContain("Grüße aus Köln");
+    expect(p.subject).toBe("Grüße");
+    const check = await checkMail({ raw: p.raw, from: p.from.address, headers: p.headers, envelopeFrom: p.envelopeFrom }, { ownDomain: "spiridu.sh", resolver: dns.resolver });
+    expect(verdictFor(check, { recipient: "shop@spiridu.sh", to: p.to.map((a) => a.address), cc: [], seenBefore: false })).toMatchObject({ verified: true, domain: "corp.com" });
+  });
+
+  it("UTF-8 mail as a text part, and the mail as a file part, come through unchanged", async () => {
+    const utf8 = mail(["From: boss@corp.com", "To: shop@spiridu.sh", "Subject: =?UTF-8?B?QnVuxIM=?=", "Content-Type: text/plain; charset=utf-8"], "Bună ziua, înțeleg.\r\n");
+    for (const filename of [undefined, "email.eml"]) {
+      const { body, contentType } = multipart("b0und4ry", [{ name: "envelope", body: envelope }, { name: "email", filename, body: utf8 }]);
+      const p = await parseSendgridInbound(body, contentType);
+      expect(Buffer.from(p.raw!).equals(utf8)).toBe(true);
+      expect(p.text.trim()).toBe("Bună ziua, înțeleg.");
+    }
+  });
+
+  it("a null sender in the envelope is kept as empty (a bounce)", async () => {
+    const { body, contentType } = multipart("xYzZY", [{ name: "email", body: latin1 }, { name: "envelope", body: JSON.stringify({ to: ["shop@spiridu.sh"], from: null }) }]);
+    expect((await parseSendgridInbound(body, contentType)).envelopeFrom).toBe("");
+  });
+
+  it("no raw bytes when the post is ambiguous: two email parts", async () => {
+    const { body, contentType } = multipart("xYzZY", [{ name: "email", body: latin1 }, { name: "email", body: "From: x@y.z\r\n\r\nhi" }, { name: "envelope", body: envelope }]);
+    expect(multipartField(body, contentType, "email")).toBeNull();
+    const p = await parseSendgridInbound(body, contentType);
+    expect(p.raw).toBeNull();
+  });
+
+  it("multipartField reads quoted names, a preamble, and refuses truncated bodies", () => {
+    const { body, contentType } = multipart("q", [{ name: "envelope", body: "{}" }, { name: "email", body: Buffer.from([0xff, 0x00, 0x0d, 0x0a, 0x2d]) }]);
+    expect([...multipartField(body, contentType, "email")!]).toEqual([0xff, 0x00, 0x0d, 0x0a, 0x2d]);
+    const withPreamble = Buffer.concat([Buffer.from("preamble\r\n"), body]);
+    expect([...multipartField(withPreamble, contentType, "email")!]).toEqual([0xff, 0x00, 0x0d, 0x0a, 0x2d]);
+    expect(multipartField(body.subarray(0, body.length - 20), contentType, "email")).toBeNull();
+    expect(multipartField(body, "multipart/form-data", "email")).toBeNull();
   });
 });

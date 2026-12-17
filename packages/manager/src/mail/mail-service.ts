@@ -33,6 +33,7 @@ import {
 } from "./mail-format.js";
 import type { ParsedInbound } from "./mail-inbound.js";
 import { deleteMailAttachment, mailAttachmentUrl, putMailAttachment } from "./mail-storage.js";
+import { checkMail, verdictFor, type DnsResolver, type MailCheck, type MailVerdict } from "./mail-verify.js";
 
 // ─── Settings ───────────────────────────────────────────────────────────────
 
@@ -112,6 +113,13 @@ function mailboxCond(mailboxId: string | null): SQL {
   return mailboxId ? eq(mailMessages.mailboxId, mailboxId) : isNull(mailMessages.mailboxId);
 }
 
+/** Shown: every message but a received one still waiting for its attachments.
+ *  Rows without a verdict were written before ready_at existed (or by an older
+ *  manager still running during a deploy) and are complete as they are. */
+function readyCond(): SQL {
+  return sql`(${mailMessages.readyAt} IS NOT NULL OR ${mailMessages.verdict} IS NULL)`;
+}
+
 // ─── Mailboxes ──────────────────────────────────────────────────────────────
 
 export interface MailboxMember {
@@ -161,7 +169,7 @@ export async function listMailboxes(userId: string, role: Role | null): Promise<
   const unreadRows = await db
     .select({ mailboxId: mailMessages.mailboxId, n: sql<number>`count(*)::int` })
     .from(mailMessages)
-    .where(and(eq(mailMessages.direction, "in"), eq(mailMessages.isRead, false), isNull(mailMessages.deletedAt)))
+    .where(and(eq(mailMessages.direction, "in"), eq(mailMessages.isRead, false), isNull(mailMessages.deletedAt), readyCond()))
     .groupBy(mailMessages.mailboxId);
   const unread = new Map(unreadRows.map((r) => [r.mailboxId ?? "", Number(r.n)]));
 
@@ -312,7 +320,7 @@ export async function listThreads(mailboxId: string | null, folder: MailFolder, 
       createdAt: mailMessages.createdAt,
     })
     .from(mailMessages)
-    .where(and(mailboxCond(mailboxId), folder === "trash" ? isNotNull(mailMessages.deletedAt) : isNull(mailMessages.deletedAt)))
+    .where(and(mailboxCond(mailboxId), folder === "trash" ? isNotNull(mailMessages.deletedAt) : isNull(mailMessages.deletedAt), readyCond()))
     .orderBy(desc(mailMessages.createdAt))
     .limit(THREAD_SCAN_LIMIT);
 
@@ -403,6 +411,9 @@ export interface MailMessageView {
   isRead: boolean;
   spamScore: number | null;
   authResults: { spf: string | null; dkim: string | null } | null;
+  /** The sender check of received mail; null for sent mail and for mail from
+   *  before the check (not verified). */
+  verdict: MailVerdict | null;
   status: "received" | "sent" | "failed";
   error: string | null;
   deleted: boolean;
@@ -431,6 +442,7 @@ function toView(m: MessageRow, attachments: MailAttachmentInfo[]): MailMessageVi
     isRead: m.isRead,
     spamScore: m.spamScore,
     authResults: m.authResults as MailMessageView["authResults"],
+    verdict: (m.verdict as MailVerdict | null) ?? null,
     status: m.status,
     error: m.error,
     deleted: m.deletedAt !== null,
@@ -461,17 +473,17 @@ export async function getThread(mailboxId: string | null, threadId: string): Pro
   const rows = await getDb()
     .select()
     .from(mailMessages)
-    .where(and(mailboxCond(mailboxId), eq(mailMessages.threadId, threadId)))
+    .where(and(mailboxCond(mailboxId), eq(mailMessages.threadId, threadId), readyCond()))
     .orderBy(asc(mailMessages.createdAt));
   return withAttachments(rows);
 }
 
-/** One message, only if it's in this mailbox. */
+/** One message, only if it's in this mailbox (and complete). */
 export async function getMessage(mailboxId: string | null, messageId: string): Promise<MailMessageView | null> {
   const rows = await getDb()
     .select()
     .from(mailMessages)
-    .where(and(mailboxCond(mailboxId), eq(mailMessages.id, messageId)))
+    .where(and(mailboxCond(mailboxId), eq(mailMessages.id, messageId), readyCond()))
     .limit(1);
   return (await withAttachments(rows))[0] ?? null;
 }
@@ -492,6 +504,7 @@ export async function findInbound(
     eq(mailMessages.mailboxId, mailboxId),
     eq(mailMessages.direction, "in"),
     isNull(mailMessages.deletedAt),
+    readyCond(),
     sql`${mailMessages.createdAt} > now() - make_interval(secs => ${Math.max(1, Math.floor(opts.sinceSeconds))})`,
   ];
   if (opts.from?.trim()) {
@@ -605,14 +618,95 @@ async function resolveThread(
 // ─── Inbound ────────────────────────────────────────────────────────────────
 
 export interface IngestResult {
-  stored: { mailboxId: string | null; messageId: string }[];
+  stored: { mailboxId: string | null; messageId: string; verdict: MailVerdict }[];
   duplicates: number;
 }
 
+export interface IngestOptions {
+  /** The sender check, when the caller ran it already. */
+  check?: MailCheck;
+  /** DNS for the sender check (tests); real DNS otherwise. */
+  resolver?: DnsResolver;
+}
+
+/** An attachment that can't be stored makes the POST fail, so SendGrid sends the
+ *  mail again and the retry finishes it; after this long it's kept as a name only. */
+export const ATTACHMENT_RETRY_MS = 3600_000;
+
+/** Deliveries of one Message-ID in progress: a SendGrid retry while the first
+ *  try is still at work waits for it instead of storing a second copy. */
+const ingesting = new Map<string, Promise<unknown>>();
+
+async function oneAtATime<T>(key: string | null, fn: () => Promise<T>): Promise<T> {
+  if (!key) return fn();
+  while (ingesting.has(key)) await ingesting.get(key)!.catch(() => {});
+  const run = fn();
+  ingesting.set(key, run);
+  try {
+    return await run;
+  } finally {
+    ingesting.delete(key);
+  }
+}
+
+/** The same signature already arrived on a message with another Message-ID:
+ *  a copy whose Message-ID was changed (it's rarely signed) to pass as new. */
+async function signatureSeen(signature: string | null, messageId: string | null): Promise<boolean> {
+  if (!signature) return false;
+  const [row] = await getDb()
+    .select({ id: mailMessages.id })
+    .from(mailMessages)
+    .where(and(
+      eq(mailMessages.direction, "in"),
+      sql`(${mailMessages.verdict}->>'signature') = ${signature}`,
+      messageId ? sql`${mailMessages.messageIdHeader} IS DISTINCT FROM ${messageId}` : sql`true`,
+    ))
+    .limit(1);
+  return !!row;
+}
+
+/** Store the attachments a message doesn't have yet (in order, so a retry
+ *  carries on where a failed try stopped), then mark it ready. */
+async function storeAttachments(messageId: string, attachments: ParsedInbound["attachments"], firstTry: Date): Promise<void> {
+  const db = getDb();
+  const [{ n }] = await db
+    .select({ n: sql<number>`count(*)::int` })
+    .from(mailAttachments)
+    .where(eq(mailAttachments.messageId, messageId));
+  for (let i = Number(n); i < attachments.length; i++) {
+    const a = attachments[i];
+    let storageKey: string | null = null;
+    try {
+      storageKey = await putMailAttachment(messageId, a.filename, a.contentType, a.content);
+    } catch (err: unknown) {
+      const why = err instanceof Error ? err.message : String(err);
+      if (Date.now() - firstTry.getTime() < ATTACHMENT_RETRY_MS) {
+        throw new Error(`attachment ${i + 1} of ${attachments.length} couldn't be stored (${why}); the message waits for SendGrid's retry`);
+      }
+      console.warn(`[mail] attachment ${i + 1} of ${attachments.length} still can't be stored after an hour, kept as a name only:`, why);
+    }
+    await db.insert(mailAttachments).values({
+      messageId,
+      filename: a.filename,
+      contentType: a.contentType,
+      size: a.content.byteLength,
+      contentId: a.contentId,
+      storageKey,
+    });
+  }
+  await db.update(mailMessages).set({ readyAt: new Date() }).where(and(eq(mailMessages.id, messageId), isNull(mailMessages.readyAt)));
+}
+
 /** Store one inbound message: a copy per recipient mailbox on our domain (one
- *  catch-all copy for all unknown addresses). Idempotent per Message-ID, since
- *  SendGrid retries a delivery whose POST didn't get a 2xx. */
-export async function ingestInbound(parsed: ParsedInbound): Promise<IngestResult> {
+ *  catch-all copy for all unknown addresses), each with its sender verdict.
+ *  A copy is shown once its attachments are stored. Idempotent per Message-ID,
+ *  since SendGrid retries a delivery whose POST didn't get a 2xx: a copy
+ *  already complete is a duplicate, one left halfway is finished. */
+export async function ingestInbound(parsed: ParsedInbound, opts: IngestOptions = {}): Promise<IngestResult> {
+  return oneAtATime(parsed.messageId, () => ingest(parsed, opts));
+}
+
+async function ingest(parsed: ParsedInbound, opts: IngestOptions): Promise<IngestResult> {
   const db = getDb();
   const { domain } = await getMailSettings();
   const ours = domain ? parsed.envelopeTo.filter((a) => addressDomain(a) === domain) : parsed.envelopeTo;
@@ -626,21 +720,52 @@ export async function ingestInbound(parsed: ParsedInbound): Promise<IngestResult
     if (!targets.has(key)) targets.set(key, { mailboxId: box?.id ?? null, address: rcpt });
   }
 
+  // checkMail never throws: a check that fails is "couldn't check", not a lost mail.
+  const check = opts.check ?? await checkMail(
+    { raw: parsed.raw, from: parsed.from.address, headers: parsed.headers, envelopeFrom: parsed.envelopeFrom },
+    { ownDomain: domain, resolver: opts.resolver },
+  );
+  const copyOf = (address: string, seenBefore: boolean) => verdictFor(check, {
+    recipient: address,
+    to: parsed.to.map((a) => a.address),
+    cc: parsed.cc.map((a) => a.address),
+    seenBefore,
+  });
+
   const text = parsed.text || (parsed.html ? htmlToText(parsed.html) : "");
   const result: IngestResult = { stored: [], duplicates: 0 };
 
   for (const { mailboxId, address } of targets.values()) {
     if (parsed.messageId) {
-      const [dupe] = await db
-        .select({ id: mailMessages.id })
+      const [existing] = await db
+        .select({
+          id: mailMessages.id,
+          readyAt: mailMessages.readyAt,
+          verdict: mailMessages.verdict,
+          // By the database's clock, as created_at was written (no time zone).
+          ageMs: sql<number>`(extract(epoch FROM now() - ${mailMessages.createdAt}) * 1000)::float8`,
+        })
         .from(mailMessages)
         .where(and(mailboxCond(mailboxId), eq(mailMessages.direction, "in"), eq(mailMessages.messageIdHeader, parsed.messageId)))
+        .orderBy(asc(mailMessages.createdAt))
         .limit(1);
-      if (dupe) {
+      if (existing && (existing.readyAt || existing.verdict === null)) {
         result.duplicates++;
         continue;
       }
+      if (existing) {
+        // A try that stopped halfway: finish it. A check that couldn't run then is run again.
+        let verdict = existing.verdict as MailVerdict;
+        if (verdict.code === "dns" || verdict.code === "error") {
+          verdict = copyOf(address, await signatureSeen(check.signature, parsed.messageId));
+          await db.update(mailMessages).set({ verdict }).where(eq(mailMessages.id, existing.id));
+        }
+        await storeAttachments(existing.id, parsed.attachments, new Date(Date.now() - Number(existing.ageMs)));
+        result.stored.push({ mailboxId, messageId: existing.id, verdict });
+        continue;
+      }
     }
+    const verdict = copyOf(address, await signatureSeen(check.signature, parsed.messageId));
     const id = randomUUID();
     const threadId = (await resolveThread(mailboxId, {
       inReplyTo: parsed.inReplyTo,
@@ -669,25 +794,12 @@ export async function ingestInbound(parsed: ParsedInbound): Promise<IngestResult
       snippet: makeSnippet(text),
       spamScore: parsed.spamScore,
       authResults: parsed.auth,
+      verdict,
+      readyAt: null,
       status: "received",
     });
-    for (const a of parsed.attachments) {
-      let storageKey: string | null = null;
-      try {
-        storageKey = await putMailAttachment(id, a.filename, a.contentType, a.content);
-      } catch (err: unknown) {
-        console.warn(`[mail] attachment upload failed (${a.filename}):`, err instanceof Error ? err.message : String(err));
-      }
-      await db.insert(mailAttachments).values({
-        messageId: id,
-        filename: a.filename,
-        contentType: a.contentType,
-        size: a.content.byteLength,
-        contentId: a.contentId,
-        storageKey,
-      });
-    }
-    result.stored.push({ mailboxId, messageId: id });
+    await storeAttachments(id, parsed.attachments, new Date());
+    result.stored.push({ mailboxId, messageId: id, verdict });
   }
   return result;
 }
@@ -828,6 +940,8 @@ async function deliver(
     status,
     error,
     sentByUserId,
+    // Shown at once, as before: no verdict, so ready_at only dates it.
+    readyAt: new Date(),
   }).returning();
 
   const infos: MailAttachmentInfo[] = [];

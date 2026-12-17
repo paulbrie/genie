@@ -1,6 +1,8 @@
 // POST /api/mail/inbound/<secret>: SendGrid Inbound Parse delivers each email
-// to the mail domain here as multipart/form-data. SendGrid can't sign these
-// posts, so the unguessable path secret (mail settings) is the auth.
+// to the mail domain here as multipart/form-data. The unguessable path secret
+// (mail settings) is the auth (SendGrid's signed posts aren't used yet). Whoever
+// has the secret can post any mail, but not a sender verdict: the manager checks
+// the sender itself on the raw mail (mail-verify.ts), not SendGrid's summary.
 //
 // Status codes matter: SendGrid retries any non-2xx for up to 3 days, so a
 // transient failure (DB down) answers 5xx to get the mail again, while a
@@ -96,10 +98,12 @@ export async function handleMailInbound(
   }
 
   try {
+    // The sender check runs inside and never throws: only a failure to store answers 5xx.
     const result = await ingestInbound(parsed);
+    const verdicts = [...new Set(result.stored.map((s) => s.verdict.code))].join(", ");
     console.log(
       `[mail] inbound from ${parsed.from.address} to ${parsed.envelopeTo.join(", ")}: ` +
-        `${result.stored.length} stored, ${result.duplicates} duplicate(s)`,
+        `${result.stored.length} stored${verdicts ? ` (sender: ${verdicts})` : ""}, ${result.duplicates} duplicate(s)`,
     );
     reply(200, { ok: true });
     // After the 200: a failed notification must not make SendGrid redeliver.

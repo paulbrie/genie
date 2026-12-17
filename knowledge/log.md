@@ -1,5 +1,8 @@
 # Genie Knowledge Bundle — Update Log
 
+## 2026-12-17
+* **Update**: [Mail](/mail.md) — the manager's own sender check (DKIM with mailauth on the raw bytes, five rules, a stored verdict), raw bytes kept from SendGrid's post, messages shown once their attachments are stored, genie-mail's fenced output and Reply-To choice.
+
 ## 2026-11-14
 * **Update**: [Mail](/mail.md) — server mailboxes: every Spiridus instance gets its own address, made on its first genie-mail call (`/api/vps/mcp/mail`), with sending limits, suspension, and sender verification shown to agents.
 

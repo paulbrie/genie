@@ -1,3 +1,4 @@
+import { sql } from "drizzle-orm";
 import { pgTable, uuid, text, boolean, timestamp, index, uniqueIndex, integer, real, jsonb, bigint } from "drizzle-orm/pg-core";
 
 export const users = pgTable("users", {
@@ -553,8 +554,15 @@ export const mailMessages = pgTable("mail_messages", {
   isRead: boolean("is_read").default(false).notNull(),
   /** SpamAssassin score from SendGrid's spam check, when enabled. */
   spamScore: real("spam_score"),
-  /** { spf, dkim } as reported by SendGrid. */
+  /** { spf, dkim } as reported by SendGrid. Not used for trust: see verdict. */
   authResults: jsonb("auth_results"),
+  /** Received mail: the manager's own sender check (mail/mail-verify.ts MailVerdict).
+   *  NULL for sent mail, and for mail received before the check existed, which
+   *  counts as not verified. */
+  verdict: jsonb("verdict"),
+  /** Set once the message's attachments are stored. A received message with a
+   *  verdict isn't shown before (mail-service readyCond); a retry completes it. */
+  readyAt: timestamp("ready_at", { withTimezone: true }),
   status: text("status", { enum: ["received", "sent", "failed"] }).notNull(),
   error: text("error"),
   sentByUserId: uuid("sent_by_user_id").references(() => users.id, { onDelete: "set null" }),
@@ -565,6 +573,8 @@ export const mailMessages = pgTable("mail_messages", {
   index("idx_mail_messages_mailbox_created").on(t.mailboxId, t.createdAt),
   index("idx_mail_messages_thread").on(t.threadId),
   index("idx_mail_messages_msgid").on(t.messageIdHeader),
+  /** The proving DKIM signature's hash: a replay with a new Message-ID shows here. */
+  index("idx_mail_messages_verdict_signature").on(sql`(verdict->>'signature')`),
 ]);
 
 /** Attachment metadata; the bytes live in the S3 bucket (BUCKET_*) under storage_key.

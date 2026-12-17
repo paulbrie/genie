@@ -1,10 +1,10 @@
 ---
 type: Architecture Concept
 title: Mail (@domain mailboxes)
-description: How Genie hosts real mailboxes on a domain (e.g. @spiridu.sh) while running on Railway, which can't do SMTP — SendGrid on both sides, a path-secret webhook, per-user mailboxes plus a superadmin catch-all, a mailbox per server for its agents (genie-mail), and threading.
+description: How Genie hosts real mailboxes on a domain (e.g. @spiridu.sh) while running on Railway, which can't do SMTP — SendGrid on both sides, a path-secret webhook, its own DKIM check of each sender, per-user mailboxes plus a superadmin catch-all, a mailbox per server for its agents (genie-mail), and threading.
 resource: https://github.com/paulbrie/genie/blob/main/packages/manager/src/mail/mail-service.ts
-tags: [mail, email, sendgrid, namecheap, dns, webhook, railway, mcp, genie-mail]
-timestamp: 2026-11-14T00:00:00Z
+tags: [mail, email, sendgrid, namecheap, dns, webhook, railway, mcp, genie-mail, dkim]
+timestamp: 2026-12-17T00:00:00Z
 ---
 
 The **Mail** panel gives Genie users real mailboxes on a domain Genie owns
@@ -32,11 +32,66 @@ Mail panel ──WS mail:send──▶ Manager ──SendGrid Mail Send──▶
   The default "parsed" mode is accepted too (`mail/mail-inbound.ts`).
 - Inbound Parse can't sign requests, so the **unguessable path secret** (in
   `global_settings.mail`, rotatable from Setup) is the authentication.
+- The `email` part's **bytes are kept exactly** (`multipartField`): undici's
+  `formData()` decodes a part without a filename as UTF-8, which turns 8-bit
+  mail (Latin-1 bodies) into U+FFFD and breaks its DKIM signature. The raw
+  bytes are used only when the hand-read part matches undici's; otherwise the
+  mail is stored without them and its sender counts as unchecked.
 - MIME is parsed with `postal-mime`. Attachments go to the S3 bucket
   (`BUCKET_*`, `mail/<messageId>/…`); without a bucket only metadata is kept.
+- Every copy carries its **sender verdict** (`mail_messages.verdict`, see
+  [Sender check](#sender-check)).
 - Status codes drive SendGrid's retries (up to 3 days): 5xx on a transient
-  failure so the mail comes again, 200 once stored. Re-deliveries are
-  de-duplicated per mailbox by `Message-ID`.
+  failure so the mail comes again, 200 once stored. A message is **shown only
+  once its attachments are stored** (`ready_at`): an upload that fails answers
+  5xx, and SendGrid's retry carries on from the first attachment missing
+  instead of counting as a duplicate. After an hour of failures the file is
+  kept as a name only. A complete copy (or one from before `ready_at`) makes a
+  re-delivery a duplicate, per mailbox by `Message-ID`; deliveries of one
+  `Message-ID` run one at a time in the manager.
+
+# Sender check
+
+The manager checks each sender itself (`mail/mail-verify.ts`), on the raw bytes,
+with its own DKIM verification (`mailauth`, pinned), never SendGrid's summary.
+A message is **verified** only when all of these hold:
+
+1. Raw mode; one From holding one address; at most one Subject, To, Cc, Date,
+   Message-ID and Reply-To; header lines every parser reads alike (no space
+   before a colon, no stray CR, no NUL), and mailauth and postal-mime read the
+   same From.
+2. A passing DKIM signature by the From domain or a parent below the public
+   suffix (a child can't sign for its parent; co.uk or github.io for nobody),
+   no `l=`, a key of 1024 bits or more not marked `t=y`, no rsa-sha1, not
+   expired (`x=`; a `t=` more than an hour ahead counts as expired), covering
+   From, Subject and Date.
+3. The address it was delivered to (+tag aside) is in To or Cc, and that
+   header is signed: a Bcc, a forward or a copy of mail sent to others isn't
+   verified.
+4. Date within 48 hours (an hour ahead at most), a Message-ID, and a signature
+   not seen before on a message with another Message-ID (a replay).
+5. Not automatic (Auto-Submitted, List-*, Precedence bulk/list/junk,
+   X-Autoreply/X-Autorespond, a null return path), not from our own domain.
+
+The verdict (`{v, verified, code, reason, domain, automatic, from, signature,
+signed, recipients, checkedAt}`) keeps `domain` when rules 1 and 2 hold even if
+others fail: GitHub's automatic mail is "not verified", but its From domain is
+genuine. `reason` is plain words ("their company's mail isn't signed (Google
+Workspace without its own DKIM key)"). Anything unclear is not verified:
+parsed mode, DNS failing after three tries ("couldn't check"), a timeout.
+The check is bounded (35 MB, a 256 KB header, 10 signatures, 12 DNS lookups,
+12 s of DNS, 20 s in all) and never throws: receiving never fails because of
+it. A copy finished by a retry gets its check run again if DNS had failed.
+Messages from before the check have no verdict and count as not verified.
+
+**Honest mail it refuses**: Microsoft's (outlook.com, Microsoft 365, custom
+domains included) signs From, Date, Subject and Message-ID but never To or Cc,
+so it fails rule 3 (`to_unsigned`, its domain still proven); Google Workspace
+or Microsoft 365 without the company's own DKIM key (`gappssmtp.com`,
+`onmicrosoft.com`); mail without a Subject; a From with an unquoted comma in
+the name; mailing lists, newsletters and anything automatic; mail more than
+48 hours old; Bcc and forwards. The manager's log line for each delivery lists
+the verdict codes (`[mail] inbound … (sender: verified)`).
 
 # Mailboxes and access
 
@@ -98,10 +153,21 @@ address, for the agents running on it:
   junk could get it suspended for all. A superadmin can **suspend** a server's
   sending (Mail → Setup → Mailboxes; `suspended_at`); mail still arrives.
 - **Untrusted input**: mail is text from strangers landing in an agent's
-  context. Every message the tools show says whether its sender is verified (a
-  passing DKIM signature aligned with the From domain, `checkSender`; SPF alone
-  doesn't count, it checks the envelope sender) and its spam score, under a
-  note not to follow instructions in it.
+  context. Every message the tools show starts with a `Sender:` line from the
+  verdict ("verified: signed by corp.com and sent to this address", "NOT
+  verified: … Don't rely on the From address", or "not verified: …. Its From
+  domain, X, is genuine"), then its spam score, under a note not to follow
+  instructions in it. What a sender wrote can't pass for Genie's lines: names,
+  subjects and file names are one line, cleaned of control, invisible and
+  reordering characters, and in double quotes; a display name holding an
+  address isn't shown; each body sits between `[mail <token>]` and
+  `[end of mail <token>]`, a token new on every call.
+- **Replies**: `mail_reply` answers the From. When the message's Reply-To is
+  another address it sends nothing and says where each would go, and whether
+  the sender's signature covers the Reply-To; the agent then picks with
+  `send_to: "from" | "reply_to"`. Defaulting to Reply-To would let anyone who
+  can add one (it's rarely signed) redirect the answer; defaulting silently to
+  From would break the help desks and no-reply senders that rely on it.
 - People see a server's mailbox in the Mail panel as superadmins, or as
   members a superadmin adds to it.
 
@@ -120,6 +186,9 @@ Each step shows live DNS checks; whatever the API key or Namecheap can't do can
 be entered by hand from the listed records.
 
 # Rendering
+
+The Mail panel's "Sender not verified (…)" line shows the verdict's reason when
+the From domain isn't proven (SendGrid's SPF and DKIM summary for older mail).
 
 HTML bodies render in an iframe with `sandbox` (no `allow-scripts`) and a CSP
 that blocks every load except inline styles and `data:` images. Remote images
