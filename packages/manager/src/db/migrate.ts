@@ -44,6 +44,7 @@ const BOOT_MIGRATIONS: { id: string; run: () => Promise<void> }[] = [
   { id: "mail", run: migrateMail },
   { id: "mail_instances", run: migrateMailInstances },
   { id: "mail_verdict", run: migrateMailVerdict },
+  { id: "mail_inbox", run: migrateMailInbox },
 ];
 
 async function tableExists(tableName: string): Promise<boolean> {
@@ -690,6 +691,58 @@ export async function migrateMailVerdict(): Promise<void> {
   await db.execute(sql`ALTER TABLE mail_messages ADD COLUMN IF NOT EXISTS ready_at TIMESTAMPTZ`);
   await db.execute(sql`UPDATE mail_messages SET ready_at = created_at WHERE ready_at IS NULL AND verdict IS NULL`);
   await db.execute(sql`CREATE INDEX IF NOT EXISTS idx_mail_messages_verdict_signature ON mail_messages ((verdict->>'signature'))`);
+}
+
+/** The server inbox (mail_inbox) and its answers (mail_respond), see
+ *  mail/mail-inbox.ts: text_from_html, each received message's place in its
+ *  mailbox's inbox and each mailbox's last place, and mail_responses.
+ *  Additive: mail already received takes places 1, 2… in the order it came
+ *  (so an inbox started "now" never lists it); a received message an older
+ *  manager finishes later is placed on the next mail_inbox call. Idempotent. */
+export async function migrateMailInbox(): Promise<void> {
+  const db = getDb();
+  await db.execute(sql`ALTER TABLE mail_messages ADD COLUMN IF NOT EXISTS text_from_html BOOLEAN`);
+  await db.execute(sql`ALTER TABLE mail_messages ADD COLUMN IF NOT EXISTS inbox_seq BIGINT`);
+  await db.execute(sql`ALTER TABLE mail_mailboxes ADD COLUMN IF NOT EXISTS inbox_seq BIGINT DEFAULT 0 NOT NULL`);
+  // As mail_verdict did: mail an older manager stored without a verdict is complete as it is.
+  await db.execute(sql`UPDATE mail_messages SET ready_at = created_at WHERE ready_at IS NULL AND verdict IS NULL`);
+  // After the places a run stopped halfway already gave, if any.
+  await db.execute(sql`
+    UPDATE mail_messages m SET inbox_seq = t.base + t.pos
+    FROM (
+      SELECT u.id, u.pos, GREATEST(b.inbox_seq, COALESCE(top.seq, 0)) AS base
+      FROM (
+        SELECT id, mailbox_id, row_number() OVER (PARTITION BY mailbox_id ORDER BY ready_at, created_at, id) AS pos
+        FROM mail_messages
+        WHERE mailbox_id IS NOT NULL AND direction = 'in' AND ready_at IS NOT NULL AND inbox_seq IS NULL
+      ) u
+      JOIN mail_mailboxes b ON b.id = u.mailbox_id
+      LEFT JOIN (SELECT mailbox_id, max(inbox_seq) AS seq FROM mail_messages WHERE inbox_seq IS NOT NULL GROUP BY mailbox_id) top ON top.mailbox_id = u.mailbox_id
+    ) t
+    WHERE m.id = t.id`);
+  await db.execute(sql`
+    UPDATE mail_mailboxes b SET inbox_seq = s.top
+    FROM (SELECT mailbox_id, max(inbox_seq) AS top FROM mail_messages WHERE mailbox_id IS NOT NULL AND inbox_seq IS NOT NULL GROUP BY mailbox_id) s
+    WHERE b.id = s.mailbox_id AND b.inbox_seq < s.top`);
+  await db.execute(sql`CREATE UNIQUE INDEX IF NOT EXISTS uq_mail_messages_inbox ON mail_messages (mailbox_id, inbox_seq) WHERE inbox_seq IS NOT NULL`);
+  await db.execute(sql`CREATE INDEX IF NOT EXISTS idx_mail_messages_unplaced ON mail_messages (mailbox_id) WHERE direction = 'in' AND inbox_seq IS NULL`);
+  await db.execute(sql`CREATE TABLE IF NOT EXISTS mail_responses (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    mailbox_id UUID NOT NULL REFERENCES mail_mailboxes(id) ON DELETE CASCADE,
+    idem_key TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    parent_id UUID REFERENCES mail_messages(id) ON DELETE SET NULL,
+    recipient TEXT NOT NULL,
+    state TEXT NOT NULL,
+    sent_message_id UUID REFERENCES mail_messages(id) ON DELETE SET NULL,
+    thread_id UUID,
+    error TEXT,
+    created_at TIMESTAMPTZ DEFAULT NOW() NOT NULL,
+    updated_at TIMESTAMPTZ DEFAULT NOW() NOT NULL
+  )`);
+  await db.execute(sql`CREATE UNIQUE INDEX IF NOT EXISTS uq_mail_responses_key ON mail_responses (mailbox_id, idem_key)`);
+  await db.execute(sql`CREATE INDEX IF NOT EXISTS idx_mail_responses_recipient ON mail_responses (mailbox_id, recipient, created_at)`);
+  await db.execute(sql`CREATE INDEX IF NOT EXISTS idx_mail_responses_parent ON mail_responses (parent_id)`);
 }
 
 /** Base image template edit history. Idempotent. */

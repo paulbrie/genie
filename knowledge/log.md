@@ -1,6 +1,7 @@
 # Genie Knowledge Bundle — Update Log
 
 ## 2026-12-17
+* **Update**: [Mail](/mail.md) — the server's admin gets `mail_inbox` (received mail after a cursor that neither skips nor repeats, the stored verdict as data, nothing marked read) and `mail_respond` (only to the verified From, Auto-Submitted, loop guards, limits, an idempotency key), unlisted to agents; migration `mail_inbox`.
 * **Update**: [Genie Standard Setup](/recipes/genie-standard.md) — the stats daemon keeps only the last three samples in `/run/genie/stats.jsonl` (atomic rename, was appended without end), prints none on stdout when a file or postback is used, and survives a failed write.
 * **Update**: [Genie Standard Setup](/recipes/genie-standard.md) — the genie-stats daemon keeps running as `genie` but gets CAP_DAC_READ_SEARCH and CAP_SYS_PTRACE (unit and sync drop-in), so `sshd -T` and `ss -p` work; fallback without them if systemd refuses.
 * **Update**: [Mail](/mail.md) — the manager's own sender check (DKIM with mailauth on the raw bytes, five rules, a stored verdict), raw bytes kept from SendGrid's post, messages shown once their attachments are stored, genie-mail's fenced output and Reply-To choice.

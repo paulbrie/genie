@@ -11,11 +11,18 @@
 // names, subjects and file names are one line each and in quotes, an address
 // written as a display name isn't shown, and each text is fenced with a token
 // new on every call.
+//
+// Two more tools are for the server's admin, not its agents (requests by email):
+// mail_inbox and mail_respond (mail/mail-inbox.ts). They answer JSON in
+// `structuredContent` (and the same JSON as text), and they aren't in
+// tools/list, so agents' tool lists stay as they were; the admin calls them by
+// name. Nothing changes for a server until something calls them.
 
 import { randomBytes } from "node:crypto";
 import { type JsonRpcRequest, jsonRpcResponse, jsonRpcError, isNotification, initializeResult } from "./mcp-jsonrpc.js";
 import * as mail from "../mail/mail-service.js";
-import { parseRecipientList, replySubject, type MailAddress } from "../mail/mail-format.js";
+import { isValidAddress, parseRecipientList, replySubject, type MailAddress } from "../mail/mail-format.js";
+import { decodeCursor, encodeCursor, listInbox, respondToSender, type InboxMessage, type RespondOutcome } from "../mail/mail-inbox.js";
 
 export interface MailMcpContext {
   server: mail.ServerRef;
@@ -145,6 +152,42 @@ const TOOLS = [
     },
   },
 ];
+
+/** The admin's tools: called by name, not listed to agents (see the top). */
+export const ADMIN_TOOLS = [
+  {
+    name: "mail_inbox",
+    description:
+      "Mail this server's mailbox received, in the order it came, after a cursor: each with the sender check the manager stored when it arrived. Marks nothing read. JSON in structuredContent: { mailbox, messages, next, more }; call again with after: next (at once while more is true).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        after: { type: "string", description: "The next of an earlier call. Without it: from the first mail" },
+        start_now: { type: "boolean", description: "List nothing; next is where mail arriving from now on starts" },
+        limit: { type: "number", description: "Default 20, at most 50" },
+      },
+    },
+  },
+  {
+    name: "mail_respond",
+    description:
+      "Answer a received message's verified sender, in its thread, with Auto-Submitted: auto-replied. Only to the From address the manager's check verified (name it in to), never Reply-To or Cc; refused when the sender isn't verified. The same idempotency_key never sends twice.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        message_id: { type: "string", description: "The message's id from mail_inbox" },
+        to: { type: "string", description: "The address it goes to: must be the message's verified sender" },
+        text: { type: "string", description: "The answer, plain text" },
+        idempotency_key: { type: "string", description: "8 to 200 of A-Z a-z 0-9 . _ : -, one per answer" },
+      },
+      required: ["message_id", "to", "text", "idempotency_key"],
+    },
+  },
+];
+
+/** The longest text a server's own answer may have. */
+export const MAX_RESPOND_CHARS = 20_000;
+const KEY_RE = /^[A-Za-z0-9._:-]{8,200}$/;
 
 // ─── Formatting (pure) ──────────────────────────────────────────────────────
 
@@ -311,12 +354,62 @@ export function replyRecipients(
   return { to, cc };
 }
 
+/** An address in the admin's JSON: the address as stored, the name one clean line. */
+function jsonAddress(a: MailAddress): { address: string; name: string } {
+  return { address: a.address, name: cleanLine(a.name, 200) };
+}
+
+/** One received message for the admin: data, cleaned like what agents see
+ *  (names and subject one line, text without hidden or reordering characters),
+ *  and the verdict exactly as stored. */
+export function inboxJson(m: InboxMessage) {
+  const body = cleanBody(m.text);
+  return {
+    id: m.id,
+    thread_id: m.threadId,
+    message_id: m.messageIdHeader,
+    ready_at: m.readyAt,
+    received_at: m.receivedAt,
+    from: jsonAddress(m.from),
+    envelope_to: m.envelopeTo,
+    to: m.to.map(jsonAddress),
+    cc: m.cc.map(jsonAddress),
+    subject: cleanLine(m.subject, 998),
+    text: body.length > MAX_BODY_CHARS ? body.slice(0, MAX_BODY_CHARS) : body,
+    text_truncated: body.length > MAX_BODY_CHARS,
+    html_only: m.htmlOnly,
+    verdict: m.verdict,
+    attachments: m.attachments.map((a) => ({
+      id: a.id,
+      filename: cleanLine(a.filename, 255),
+      content_type: a.contentType.split(";")[0].toLowerCase().replace(/[^a-z0-9.+/-]/g, "").slice(0, 100),
+      size: a.size,
+      stored: a.stored,
+      inline: a.inline,
+    })),
+  };
+}
+
+/** mail_respond's outcome for the admin. */
+export function respondJson(o: RespondOutcome) {
+  return o.sent
+    ? { sent: true, repeated: o.repeated, message_id: o.messageId, thread_id: o.threadId, to: o.to }
+    : { sent: false, refused: o.refused, reason: o.reason, ...(o.messageId ? { message_id: o.messageId } : {}) };
+}
+
 // ─── Handler ────────────────────────────────────────────────────────────────
 
-type Content = { content: { type: "text"; text: string }[]; isError?: boolean };
+type Content = { content: { type: "text"; text: string }[]; isError?: boolean; structuredContent?: Record<string, unknown> };
 
 const ok = (text: string): Content => ({ content: [{ type: "text", text }] });
 const fail = (text: string): Content => ({ content: [{ type: "text", text }], isError: true });
+/** JSON for a program: in structuredContent, and as text for clients that read only that. */
+const data = (value: Record<string, unknown>, isError = false): Content => ({
+  content: [{ type: "text", text: JSON.stringify(value) }],
+  structuredContent: value,
+  ...(isError ? { isError: true } : {}),
+});
+const refused = (reason: string): Content => data({ sent: false, refused: "bad_input", reason }, true);
 
 function str(v: unknown): string {
   return typeof v === "string" ? v.trim() : "";
@@ -453,6 +546,32 @@ async function runTool(name: string, args: Record<string, unknown>, ctx: MailMcp
       if (!found || found.mailboxId !== box.id) return fail(`No attachment ${attachmentId} in ${box.address}`);
       return ok(await found.resolve(false));
     }
+
+    case "mail_inbox": {
+      const startNow = args.start_now === true;
+      const given = args.after !== undefined && args.after !== null && args.after !== "";
+      if (startNow && given) return fail("Give after or start_now, not both");
+      const after = given ? decodeCursor(typeof args.after === "string" ? args.after : "") : null;
+      if (given && after === null) return fail("after must be the next of an earlier mail_inbox call");
+      const page = await listInbox(box.id, { after, limit: clamp(args.limit, 20, 1, 50), startNow });
+      return data({ mailbox: box.address, messages: page.messages.map(inboxJson), next: encodeCursor(page.next), more: page.more });
+    }
+
+    case "mail_respond": {
+      const messageId = str(args.message_id);
+      if (!UUID_RE.test(messageId)) return refused("message_id must be a message's id from mail_inbox");
+      const to = str(args.to);
+      if (!isValidAddress(to)) return refused("to must be one plain address: the message's verified sender");
+      const text = typeof args.text === "string" ? args.text : "";
+      if (!text.trim()) return refused("text is empty");
+      if (text.length > MAX_RESPOND_CHARS) return refused(`text is longer than ${MAX_RESPOND_CHARS} characters`);
+      const key = typeof args.idempotency_key === "string" ? args.idempotency_key : "";
+      if (!KEY_RE.test(key)) return refused("idempotency_key must be 8 to 200 of A-Z a-z 0-9 . _ : -");
+      const outcome = await respondToSender(box, { messageId, to, text, key });
+      // A copy was stored (sent, or refused by SendGrid): open Mail panels refresh.
+      if ((outcome.sent && !outcome.repeated) || (!outcome.sent && outcome.refused === "send_failed" && outcome.messageId)) ctx.onMailChanged(box.id);
+      return data(respondJson(outcome), !outcome.sent);
+    }
   }
   throw new Error(`Unknown tool: ${name}`);
 }
@@ -469,7 +588,7 @@ export async function handleMailMcpRequest(parsed: JsonRpcRequest, ctx: MailMcpC
   if (method !== "tools/call") return jsonRpcError(id, -32601, `Method not found: ${method}`);
 
   const name = params?.name as string;
-  if (!TOOLS.some((t) => t.name === name)) return jsonRpcError(id, -32602, `Unknown tool: ${name}`);
+  if (![...TOOLS, ...ADMIN_TOOLS].some((t) => t.name === name)) return jsonRpcError(id, -32602, `Unknown tool: ${name}`);
   try {
     return jsonRpcResponse(id, await runTool(name, (params?.arguments ?? {}) as Record<string, unknown>, ctx));
   } catch (err: unknown) {

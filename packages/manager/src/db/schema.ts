@@ -508,6 +508,9 @@ export const mailMailboxes = pgTable("mail_mailboxes", {
   instanceId: text("instance_id"),
   /** Set by a superadmin: the server's agents can't send from it until resumed. */
   suspendedAt: timestamp("suspended_at"),
+  /** The last place given in its server inbox (mail_messages.inbox_seq): only
+   *  grows, so a purged message never frees its place for another. */
+  inboxSeq: bigint("inbox_seq", { mode: "number" }).default(0).notNull(),
   createdAt: timestamp("created_at").defaultNow().notNull(),
 }, (t) => [
   uniqueIndex("uq_mail_mailboxes_instance").on(t.projectId, t.instanceId),
@@ -563,6 +566,13 @@ export const mailMessages = pgTable("mail_messages", {
   /** Set once the message's attachments are stored. A received message with a
    *  verdict isn't shown before (mail-service readyCond); a retry completes it. */
   readyAt: timestamp("ready_at", { withTimezone: true }),
+  /** Received mail whose text is made from its HTML (it had no plain-text part).
+   *  NULL for mail from before the column. */
+  textFromHtml: boolean("text_from_html"),
+  /** Its place in its mailbox's server inbox (mail_inbox, mail/mail-inbox.ts),
+   *  given once it's ready, in the order messages became ready. Set once, never
+   *  changed. */
+  inboxSeq: bigint("inbox_seq", { mode: "number" }),
   status: text("status", { enum: ["received", "sent", "failed"] }).notNull(),
   error: text("error"),
   sentByUserId: uuid("sent_by_user_id").references(() => users.id, { onDelete: "set null" }),
@@ -575,6 +585,37 @@ export const mailMessages = pgTable("mail_messages", {
   index("idx_mail_messages_msgid").on(t.messageIdHeader),
   /** The proving DKIM signature's hash: a replay with a new Message-ID shows here. */
   index("idx_mail_messages_verdict_signature").on(sql`(verdict->>'signature')`),
+  /** The server inbox's order, and no place given twice. */
+  uniqueIndex("uq_mail_messages_inbox").on(t.mailboxId, t.inboxSeq).where(sql`inbox_seq IS NOT NULL`),
+  /** Received messages not placed yet: what each mail_inbox call looks for. */
+  index("idx_mail_messages_unplaced").on(t.mailboxId).where(sql`direction = 'in' AND inbox_seq IS NULL`),
+]);
+
+/** Answers a server sent with mail_respond, one per call: the claim that keeps a
+ *  call retried with the same key from sending twice, and what the per-message
+ *  and per-recipient limits count (mail/mail-inbox.ts). */
+export const mailResponses = pgTable("mail_responses", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  mailboxId: uuid("mailbox_id").references(() => mailMailboxes.id, { onDelete: "cascade" }).notNull(),
+  /** The caller's idempotency key, unique per mailbox. */
+  idemKey: text("idem_key").notNull(),
+  /** sha256 of the call's message id, recipient and text: a key reused for another answer is refused. */
+  fingerprint: text("fingerprint").notNull(),
+  /** The message answered. */
+  parentId: uuid("parent_id").references(() => mailMessages.id, { onDelete: "set null" }),
+  /** Lowercase address it went to: the parent's verified sender. */
+  recipient: text("recipient").notNull(),
+  /** sending (claimed, or stopped midway: it may have gone) | sent | failed (SendGrid refused). */
+  state: text("state", { enum: ["sending", "sent", "failed"] }).notNull(),
+  sentMessageId: uuid("sent_message_id").references(() => mailMessages.id, { onDelete: "set null" }),
+  threadId: uuid("thread_id"),
+  error: text("error"),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+}, (t) => [
+  uniqueIndex("uq_mail_responses_key").on(t.mailboxId, t.idemKey),
+  index("idx_mail_responses_recipient").on(t.mailboxId, t.recipient, t.createdAt),
+  index("idx_mail_responses_parent").on(t.parentId),
 ]);
 
 /** Attachment metadata; the bytes live in the S3 bucket (BUCKET_*) under storage_key.

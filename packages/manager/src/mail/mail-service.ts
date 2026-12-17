@@ -116,7 +116,7 @@ function mailboxCond(mailboxId: string | null): SQL {
 /** Shown: every message but a received one still waiting for its attachments.
  *  Rows without a verdict were written before ready_at existed (or by an older
  *  manager still running during a deploy) and are complete as they are. */
-function readyCond(): SQL {
+export function readyCond(): SQL {
   return sql`(${mailMessages.readyAt} IS NOT NULL OR ${mailMessages.verdict} IS NULL)`;
 }
 
@@ -421,7 +421,7 @@ export interface MailMessageView {
   attachments: MailAttachmentInfo[];
 }
 
-type MessageRow = typeof mailMessages.$inferSelect;
+export type MessageRow = typeof mailMessages.$inferSelect;
 
 function toView(m: MessageRow, attachments: MailAttachmentInfo[]): MailMessageView {
   return {
@@ -791,6 +791,7 @@ async function ingest(parsed: ParsedInbound, opts: IngestOptions): Promise<Inges
       subject: parsed.subject,
       textBody: text,
       htmlBody: parsed.html,
+      textFromHtml: !parsed.text && !!parsed.html,
       snippet: makeSnippet(text),
       spamScore: parsed.spamScore,
       authResults: parsed.auth,
@@ -858,15 +859,23 @@ export async function sendMail(input: SendMailInput, sentBy: { userId: string; r
   return deliver(domain, from, await findMailboxByAddress(from), parent, input, sentBy.userId);
 }
 
+export interface DeliverOptions {
+  /** More headers on the outgoing mail (e.g. Auto-Submitted). */
+  headers?: Record<string, string>;
+  /** A sent reply marks the parent's thread read (default true). */
+  markParentRead?: boolean;
+}
+
 /** Send `input` as `from` (already allowed) through SendGrid, and keep the copy
  *  in `box` (the catch-all when null). */
-async function deliver(
+export async function deliver(
   domain: string,
   from: string,
   box: { id: string; displayName: string } | null,
   parent: MessageRow | null,
   input: Omit<SendMailInput, "from">,
   sentByUserId: string | null,
+  opts: DeliverOptions = {},
 ): Promise<{ mailboxId: string | null; message: MailMessageView }> {
   const subject = input.subject.trim() || "(no subject)";
   const attachments = (input.attachments ?? []).map((a) => ({ ...a, bytes: Buffer.from(a.content, "base64") }));
@@ -894,7 +903,7 @@ async function deliver(
     try {
       const sgMail = (await import("@sendgrid/mail")).default;
       sgMail.setApiKey(apiKey);
-      const headers: Record<string, string> = { "Message-ID": messageIdHeader };
+      const headers: Record<string, string> = { ...opts.headers, "Message-ID": messageIdHeader };
       if (inReplyTo) headers["In-Reply-To"] = inReplyTo;
       if (references) headers.References = references;
       await sgMail.send({
@@ -962,7 +971,7 @@ async function deliver(
     infos.push({ id: att.id, filename: att.filename, contentType: att.contentType, size: att.size, stored: !!storageKey });
   }
 
-  if (status === "sent" && parent && parent.direction === "in" && !parent.isRead) {
+  if (status === "sent" && opts.markParentRead !== false && parent && parent.direction === "in" && !parent.isRead) {
     await markThreadRead(parent.mailboxId, parent.threadId, true);
   }
   return { mailboxId, message: toView(row, infos) };
@@ -1078,8 +1087,8 @@ export interface ServerSendUsage {
 
 /** Messages sent from a mailbox in the last hour and day (failed ones count:
  *  each was a try at SendGrid). */
-export async function serverSendUsage(mailboxId: string): Promise<ServerSendUsage> {
-  const rows = await getDb().execute<{ hour: number; day: number; hour_frees: number | null; day_frees: number | null }>(sql`
+export async function serverSendUsage(mailboxId: string, db: Pick<ReturnType<typeof getDb>, "execute"> = getDb()): Promise<ServerSendUsage> {
+  const rows = await db.execute<{ hour: number; day: number; hour_frees: number | null; day_frees: number | null }>(sql`
     SELECT
       count(*) FILTER (WHERE created_at > now() - interval '1 hour')::int AS hour,
       count(*)::int AS day,
@@ -1101,6 +1110,17 @@ function inMinutes(seconds: number | null): string {
   return seconds === null ? "later" : `in ${Math.max(1, Math.ceil(seconds / 60))} min`;
 }
 
+/** Why `address` may not send now (its hourly or daily limit is reached), or null. */
+export function overLimit(address: string, usage: ServerSendUsage, limits: ServerSendLimits): string | null {
+  if (usage.lastHour >= limits.perHour) {
+    return `${address} has sent ${usage.lastHour} messages in the last hour, its limit; the next one can go ${inMinutes(usage.hourFreesIn)}`;
+  }
+  if (usage.lastDay >= limits.perDay) {
+    return `${address} has sent ${usage.lastDay} messages in the last day, its limit; the next one can go ${inMinutes(usage.dayFreesIn)}`;
+  }
+  return null;
+}
+
 /** Send as a server: from its own mailbox only, replying only to its own mail,
  *  within its limits, unless suspended. */
 export async function sendServerMail(box: ServerMailbox, input: Omit<SendMailInput, "from">): Promise<{ mailboxId: string; message: MailMessageView }> {
@@ -1111,13 +1131,8 @@ export async function sendServerMail(box: ServerMailbox, input: Omit<SendMailInp
   if (recipients === 0) throw new Error("Add at least one recipient");
   const limits = serverSendLimits();
   if (recipients > limits.maxRecipients) throw new Error(`At most ${limits.maxRecipients} recipients per message (to + cc)`);
-  const usage = await serverSendUsage(box.id);
-  if (usage.lastHour >= limits.perHour) {
-    throw new Error(`${box.address} has sent ${usage.lastHour} messages in the last hour, its limit; the next one can go ${inMinutes(usage.hourFreesIn)}`);
-  }
-  if (usage.lastDay >= limits.perDay) {
-    throw new Error(`${box.address} has sent ${usage.lastDay} messages in the last day, its limit; the next one can go ${inMinutes(usage.dayFreesIn)}`);
-  }
+  const over = overLimit(box.address, await serverSendUsage(box.id), limits);
+  if (over) throw new Error(over);
 
   let parent: MessageRow | null = null;
   if (input.replyToMessageId) {

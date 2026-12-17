@@ -1,7 +1,7 @@
 ---
 type: Architecture Concept
 title: Mail (@domain mailboxes)
-description: How Genie hosts real mailboxes on a domain (e.g. @spiridu.sh) while running on Railway, which can't do SMTP — SendGrid on both sides, a path-secret webhook, its own DKIM check of each sender, per-user mailboxes plus a superadmin catch-all, a mailbox per server for its agents (genie-mail), and threading.
+description: How Genie hosts real mailboxes on a domain (e.g. @spiridu.sh) while running on Railway, which can't do SMTP — SendGrid on both sides, a path-secret webhook, its own DKIM check of each sender, per-user mailboxes plus a superadmin catch-all, a mailbox per server for its agents (genie-mail) and its admin (mail_inbox, mail_respond), and threading.
 resource: https://github.com/paulbrie/genie/blob/main/packages/manager/src/mail/mail-service.ts
 tags: [mail, email, sendgrid, namecheap, dns, webhook, railway, mcp, genie-mail, dkim]
 timestamp: 2026-12-17T00:00:00Z
@@ -146,7 +146,8 @@ address, for the agents running on it:
   is what agents use for sign-ups.
 - **Tools**: `mail_address`, `mail_list`, `mail_read`, `mail_wait` (polls for
   a matching message, one that came before the call included: verification
-  codes), `mail_send`, `mail_reply`, `mail_mark`, `mail_attachment`.
+  codes), `mail_send`, `mail_reply`, `mail_mark`, `mail_attachment`; and,
+  unlisted, the admin's `mail_inbox` and `mail_respond` (below).
 - **Limits** (`sendServerMail`): 20 sends an hour, 100 a day, 10 recipients a
   message (`MAIL_SERVER_*` env), counted from the mailbox's outgoing rows, failed
   ones included. Every server shares one SendGrid account, so one agent mailing
@@ -170,6 +171,96 @@ address, for the agents running on it:
   From would break the help desks and no-reply senders that rely on it.
 - People see a server's mailbox in the Mail panel as superadmins, or as
   members a superadmin adds to it.
+
+## The server's admin: mail_inbox and mail_respond
+
+Two more genie-mail tools are for the server's admin (requests by email), not
+its agents (`mail/mail-inbox.ts`). They're **not in `tools/list`**, so agents'
+tool lists are as before; the admin calls them by name with the box's token
+(`/opt/project/.mcp.json`, as `src/lib/genie-mcp.ts` does), and an older manager
+answers `Unknown tool`. They reach the token's own mailbox only, mark nothing
+read and move nothing: `mail_list`, `mail_read` and `mail_wait` show the same.
+Both answer JSON in `structuredContent`, and the same JSON as the text.
+Nothing changes for a server until something calls them.
+
+**`mail_inbox {after?, start_now?, limit?}`** (limit 1 to 50, default 20) lists
+received mail in the order it became complete, trash included, and answers
+`{ mailbox, messages, next, more }`. Call again with `after: next`, at once while
+`more` is true. `start_now: true` lists nothing and gives the `next` after which
+mail arriving from now on comes; without `after` the list starts at the first
+mail. Each message:
+
+```json
+{ "id": "<manager message id: mail_respond's message_id>", "thread_id": "…",
+  "message_id": "<Message-ID header>", "ready_at": "…", "received_at": "…",
+  "from": { "address": "ana@corp.com", "name": "Ana" },
+  "envelope_to": "shop+web@spiridu.sh", "to": [ … ], "cc": [ … ],
+  "subject": "…", "text": "…", "text_truncated": false, "html_only": false,
+  "verdict": { "v": 1, "verified": true, "code": "verified",
+               "reason": "signed by corp.com and sent to this address",
+               "domain": "corp.com", "from": "ana@corp.com", … },
+  "attachments": [ { "id": "…", "filename": "shot.png", "content_type": "image/png",
+                     "size": 48213, "stored": true, "inline": false } ] }
+```
+
+`verdict` is the sender check stored when the mail arrived, as stored: never
+worked out from the mail's text. `null` means mail from before the check: not
+verified. Names and the subject are one clean line, and `text` has hidden and
+reordering characters taken out, as for agents. `text` stops at 20,000
+characters (`text_truncated`). `html_only` says the words are only in the HTML
+(no plain-text part, or a blank one); for mail from before the column, any
+HTML counts. `envelope_to` is the address this copy came to, `+tag` kept.
+
+**The cursor neither skips nor repeats.** The first `mail_inbox` call after a
+message is complete (`ready_at`) gives it a place,
+`mail_messages.inbox_seq`: the mailbox's next number
+(`mail_mailboxes.inbox_seq`, which only grows), in the order mail became ready.
+Places are written once, with the mailbox's row locked (`FOR NO KEY UPDATE`,
+so mail still arrives meanwhile) until they're committed, so they become
+visible in order: no call lists place n+1 while n is still being written, and
+a purged message never frees its number. `next` is `i1.<place>`. Nothing
+depends on clocks or on Postgres transaction ids, which a dump and restore
+would start again: mail arriving in the same millisecond, attachments stored
+late and concurrent callers are each listed once.
+
+**`mail_respond {message_id, to, text, idempotency_key}`** answers a received
+message's sender in its thread (`Re:` subject, In-Reply-To, References), from
+the server's address, with `Auto-Submitted: auto-replied` (RFC 3834) and
+`X-Auto-Response-Suppress: All`, plain text up to 20,000 characters. It goes to
+one address only: the From the manager's check verified (`verdict.from`),
+never Reply-To, Cc or anyone named in the text. `to` must name that address,
+or nothing is sent. Refused (`isError`, `{ sent: false, refused, reason }`) when:
+
+- the verdict isn't `verified` (`not_verified`; mail from before the check too),
+  or it's mail the server sent (`not_received`), or isn't in its mailbox
+  (`not_found`);
+- loops: an automatic mail, a bounce or list address (`mailer-daemon`,
+  `postmaster`, `no-reply`, `*-request`, `owner-*`…) (`automatic`), our own
+  mail domain or under it (`own_address`);
+- the server's limits (20 an hour, 100 a day, its agents' mail and answers
+  still sending included) (`limit`), its suspension (`suspended`), 3 answers a
+  message (`message_limit`), 6 an hour to one address (`recipient_limit`).
+
+The answer marks nothing read. Each call carries an idempotency key (8 to 200
+of `A-Z a-z 0-9 . _ : -`, one per answer). Its claim (`mail_responses`) is
+written before sending, one call at a time per mailbox (its row locked), so
+concurrent calls can't all pass the counts. The same key again answers what
+the first call did: `{ sent: true, repeated: true, … }`, or `send_failed` with
+SendGrid's error (not tried again with that key), or `in_doubt` when the first
+stopped midway ("may have gone": not sent again). The same key with another
+message, address or text: `key_reused`. A refusal before the claim (limits,
+suspension) leaves the key free.
+
+Migration `mail_inbox` (boot, additive): `mail_messages.text_from_html`,
+`mail_messages.inbox_seq` with a unique index per mailbox and a partial index
+of the unplaced, `mail_mailboxes.inbox_seq` (default 0), and `mail_responses`.
+Mail already received gets places 1, 2… per mailbox in the order it came, so an
+inbox started now never lists it. A copy an older manager finishes during the
+deploy is placed on the next call. Like every mail column, the code reads and
+writes these columns in every mail query: a manager live without the migration
+(it runs at boot; a failure is logged and the manager starts anyway) fails
+every mail query, and SendGrid retries the posts for 3 days, so nothing is lost
+once the migration runs.
 
 # Domain setup (Mail → Setup)
 
