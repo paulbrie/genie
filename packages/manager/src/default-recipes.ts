@@ -648,6 +648,14 @@ Type=simple
 User=genie
 Group=genie
 RuntimeDirectory=genie
+# Runs as genie, not root (it also writes in genie-local's .activity directory).
+# Only what its two reads need: CAP_DAC_READ_SEARCH (read root-only sshd config
+# and host keys for sshd -T; other users' /proc fds for ss -p) and
+# CAP_SYS_PTRACE (ss -p naming other users' sockets). Same lines as the drop-in
+# Genie writes on every sync (STATS_CAPABILITY_LINES).
+AmbientCapabilities=CAP_DAC_READ_SEARCH CAP_SYS_PTRACE
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_SYS_PTRACE
+NoNewPrivileges=yes
 ExecStart=/usr/bin/node /usr/lib/node_modules/@genie/vps-stats/dist/daemon.js --interval 5 --output /run/genie/stats.jsonl
 Restart=on-failure
 RestartSec=3

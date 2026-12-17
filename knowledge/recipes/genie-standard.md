@@ -6,7 +6,7 @@ resource: https://github.com/paulbrie/genie/blob/main/packages/manager/src/defau
 slug: genie-standard
 icon: Sparkles
 tags: [recipe, bootstrap, vps, baseline]
-timestamp: 2026-06-14T00:00:00Z
+timestamp: 2026-12-17T00:00:00Z
 ---
 
 `genie-standard` is the foundational [Recipe](./recipe.md) that makes a bare VM
@@ -23,6 +23,21 @@ into a Genie-ready VPS. The Manager applies it as root over SSH; once it reports
 * **Claude Code** (`claude`) and **`dtach`** (used to persist terminal sessions).
 * **`/opt/project`**, owned by `genie`.
 * A **`genie-stats`** systemd service (the Manager syncs the stats bundle after install).
+  It runs as `genie`, not root (it also writes in genie-local's `.activity`
+  directory), with only `AmbientCapabilities=CAP_DAC_READ_SEARCH CAP_SYS_PTRACE`,
+  the same two as `CapabilityBoundingSet`, and `NoNewPrivileges=yes`: the first
+  reads any file (the root-only `sshd_config.d` files and host keys for
+  `sshd -T`, other users' `/proc/<pid>/fd` for `ss -p`), the second lets `ss -p`
+  name other users' sockets. The daemon only reads with them, but a hijacked one
+  could read any file and, with the second, take over other processes. The same lines are in the
+  drop-in `10-genie-postback.conf` that the Manager rewrites on every sync
+  (the stats button, and after this recipe runs), so a server set up earlier
+  gets them on its next sync without re-running the recipe. If systemd refuses
+  them (an old systemd, a container without those capabilities), the sync
+  writes `90-genie-no-caps.conf` taking them off again: the daemon runs as plain
+  `genie`, the sshd values and port owners stay empty, and the sync says so.
+  The daemon logs one line to the journal when `sshd -T` fails or `ss` shows
+  sockets without an owner.
 
 # Schema
 

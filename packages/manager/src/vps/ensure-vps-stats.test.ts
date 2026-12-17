@@ -30,8 +30,12 @@ const {
   buildIdentityWriteCommand,
   buildInstanceIdentity,
   buildStatsDropin,
+  buildStatsRestartCommand,
+  STATS_CAPABILITY_LINES,
   GENIE_INSTANCE_IDENTITY_PATH,
 } = await import("./ensure-vps-stats.js");
+
+const { DEFAULT_RECIPES } = await import("../default-recipes.js");
 
 const PROJECT = "11111111-2222-4333-8444-555555555555";
 const conn = { host: "10.0.0.1", port: 22, username: "genie", privateKeyPath: "" };
@@ -120,5 +124,74 @@ describe("the generated shell, run for real", () => {
     expect(fs.existsSync(`${paths.dropinPath}.tmp`)).toBe(false);
     expect(fs.statSync(paths.identityPath).mode & 0o777).toBe(0o644);
     expect(JSON.parse(fs.readFileSync(paths.identityPath, "utf8"))).toEqual(id);
+  });
+});
+
+describe("the stats daemon's capabilities", () => {
+  const id = { managerUrl: "https://manager.test", projectId: PROJECT, instanceId: "inst-1", publicOrigin: null };
+  const CAPS = "CAP_DAC_READ_SEARCH CAP_SYS_PTRACE";
+
+  it("the drop-in carries exactly the two capabilities, bounded, and keeps the token", () => {
+    const dropin = buildStatsDropin(id, "tok");
+    expect(dropin).toContain(`AmbientCapabilities=${CAPS}\n`);
+    expect(dropin).toContain(`CapabilityBoundingSet=${CAPS}\n`);
+    expect(dropin).toContain("NoNewPrivileges=yes\n");
+    expect(dropin).toContain("Environment=GENIE_STATS_TOKEN=tok");
+    expect(dropin).not.toMatch(/^User=/m); // stays genie, never root
+    expect(dropin.match(/CAP_[A-Z_]+/g)?.sort()).toEqual(["CAP_DAC_READ_SEARCH", "CAP_DAC_READ_SEARCH", "CAP_SYS_PTRACE", "CAP_SYS_PTRACE"]);
+  });
+
+  it("the genie-standard recipe's unit has the same lines and still runs as genie", () => {
+    const recipe = DEFAULT_RECIPES.find((r) => r.slug === "genie-standard")!;
+    const script = JSON.stringify(recipe);
+    const body = recipe.installScript.split("<< 'GENIE_STATS_UNIT'\n")[1].split("\nGENIE_STATS_UNIT")[0];
+    expect(script).toContain("genie-stats.service");
+    expect(body).toMatch(/^User=genie$/m);
+    for (const line of STATS_CAPABILITY_LINES) expect(body.split("\n")).toContain(line);
+  });
+});
+
+describe("buildStatsRestartCommand, run for real against a stub systemctl", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "genie-restart-"));
+  afterAll(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const bin = path.join(dir, "bin");
+  const nocaps = path.join(dir, "90-genie-no-caps.conf");
+  fs.mkdirSync(bin);
+  fs.writeFileSync(path.join(bin, "sudo"), '#!/bin/sh\nexec "$@"\n', { mode: 0o755 });
+  // is-active fails while STUB_REFUSES is set and the no-caps override is absent.
+  fs.writeFileSync(
+    path.join(bin, "systemctl"),
+    `#!/bin/sh
+case "$1" in
+  list-unit-files) [ -n "$STUB_NO_UNIT" ] || echo "$2 enabled" ;;
+  is-active) [ -n "$STUB_REFUSES" ] && [ ! -f "${nocaps}" ] && { echo failed; exit 3; }; echo active ;;
+  restart) echo "$*" >> "${dir}/log" ;;
+esac
+exit 0
+`,
+    { mode: 0o755 },
+  );
+  const run = (extra: Record<string, string>) =>
+    execFileSync("sh", ["-c", buildStatsRestartCommand("genie-stats.service", nocaps)], {
+      env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, ...extra },
+    }).toString().trim().split("\n").pop();
+
+  it("active when systemd accepts the capabilities", () => {
+    expect(run({})).toBe("active");
+    expect(fs.existsSync(nocaps)).toBe(false);
+  });
+
+  it("falls back to a no-capabilities override when the service won't start, and says so", () => {
+    expect(run({ STUB_REFUSES: "1" })).toBe("active-nocaps");
+    expect(fs.readFileSync(nocaps, "utf8")).toContain("AmbientCapabilities=\n");
+  });
+
+  it("the next run drops the override and tries the capabilities again", () => {
+    expect(run({})).toBe("active");
+    expect(fs.existsSync(nocaps)).toBe(false);
+  });
+
+  it("no-unit when the recipe's unit isn't installed", () => {
+    expect(run({ STUB_NO_UNIT: "1" })).toBe("no-unit");
   });
 });

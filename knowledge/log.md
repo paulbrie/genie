@@ -1,6 +1,7 @@
 # Genie Knowledge Bundle — Update Log
 
 ## 2026-12-17
+* **Update**: [Genie Standard Setup](/recipes/genie-standard.md) — the genie-stats daemon keeps running as `genie` but gets CAP_DAC_READ_SEARCH and CAP_SYS_PTRACE (unit and sync drop-in), so `sshd -T` and `ss -p` work; fallback without them if systemd refuses.
 * **Update**: [Mail](/mail.md) — the manager's own sender check (DKIM with mailauth on the raw bytes, five rules, a stored verdict), raw bytes kept from SendGrid's post, messages shown once their attachments are stored, genie-mail's fenced output and Reply-To choice.
 
 ## 2026-11-14

@@ -18,6 +18,11 @@ export const GENIE_STANDARD_RECIPE_SLUG = "genie-standard";
 const STATS_DROPIN_DIR = `/etc/systemd/system/${GENIE_STATS_SYSTEMD_UNIT}.d`;
 const STATS_DROPIN_PATH = `${STATS_DROPIN_DIR}/10-genie-postback.conf`;
 
+/** Written only when systemd refuses the capabilities below on a server (an old
+ *  systemd, or a container whose bounding set lacks them): it takes them off
+ *  again so the daemon runs as plain genie, as before. Not secret, 0644. */
+const STATS_NOCAPS_PATH = `${STATS_DROPIN_DIR}/90-genie-no-caps.conf`;
+
 const VERSION_FILE = `${VPS_STATS_REMOTE_BASE}/.version`;
 
 /** genie-local's user-activity spool, shipped by the daemon to
@@ -129,7 +134,28 @@ export interface PostbackIdentity {
   publicOrigin: string | null;
 }
 
-/** The genie-stats drop-in: postback env, including the bearer token. */
+/** The unit runs as User=genie (not root: the daemon also renames, writes and
+ *  deletes in genie-local's .activity directory, which as root would open
+ *  symlink tricks and leave root-owned files there). These give it just what
+ *  its two privileged reads need, and children (sshd -T, ss) inherit them:
+ *  - CAP_DAC_READ_SEARCH: read any file, whatever its mode (root-only
+ *    sshd_config.d drop-ins and the host keys, for `sshd -T`; /proc/<pid>/fd of
+ *    other users' processes, for `ss -p`). Read only: it writes nothing.
+ *  - CAP_SYS_PTRACE: the ptrace-access check on other users' processes
+ *    (/proc/<pid>/fd links), which `ss -p` needs to name a socket's owner.
+ *    The daemon only looks, but the capability would let it take over another
+ *    user's process: less than root by design, not harmless if it's hijacked.
+ *  The bounding set caps what the process or its children could ever hold at
+ *  these two; NoNewPrivileges stops setuid binaries adding to them. The same
+ *  lines are in the genie-standard recipe's unit (default-recipes.ts). */
+export const STATS_CAPABILITY_LINES: readonly string[] = [
+  "AmbientCapabilities=CAP_DAC_READ_SEARCH CAP_SYS_PTRACE",
+  "CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_SYS_PTRACE",
+  "NoNewPrivileges=yes",
+];
+
+/** The genie-stats drop-in: postback env, including the bearer token, and the
+ *  capabilities (so an existing server gets them without re-running the recipe). */
 export function buildStatsDropin(id: PostbackIdentity, token: string): string {
   return [
     "[Service]",
@@ -138,6 +164,7 @@ export function buildStatsDropin(id: PostbackIdentity, token: string): string {
     `Environment=GENIE_PROJECT_ID=${id.projectId}`,
     `Environment=GENIE_INSTANCE_ID=${id.instanceId}`,
     `Environment=GENIE_ACTIVITY_FILE=${GENIE_ACTIVITY_SPOOL_PATH}`,
+    ...STATS_CAPABILITY_LINES,
     "",
   ].join("\n");
 }
@@ -231,6 +258,41 @@ export async function writeStatsPostbackDropin(
   return true;
 }
 
+/** Shell that restarts genie-stats and prints, as its last line, `active`,
+ *  `active-nocaps`, `no-unit` or the state systemd reports. Every run first
+ *  drops the no-capabilities override, so a server that refused them is tried
+ *  again; if the service then isn't running (systemd failing at 218/CAPABILITIES
+ *  or the like), the override is written and the service restarted once more,
+ *  so the daemon never stays down because of the capabilities. */
+export function buildStatsRestartCommand(
+  unit: string = GENIE_STATS_SYSTEMD_UNIT,
+  nocapsPath: string = STATS_NOCAPS_PATH,
+): string {
+  const nocaps = Buffer.from(
+    [
+      "[Service]",
+      "AmbientCapabilities=",
+      // ("~" is the full set again, as without the line; empty would be none at all)
+      "CapabilityBoundingSet=~",
+      "NoNewPrivileges=no",
+      "",
+    ].join("\n"),
+  ).toString("base64");
+  return (
+    `sudo rm -f ${nocapsPath}; sudo systemctl daemon-reload 2>/dev/null; ` +
+    `if systemctl list-unit-files ${unit} 2>/dev/null | grep -q ${unit}; then ` +
+    `sudo systemctl enable ${unit} 2>/dev/null; ` +
+    `sudo systemctl restart ${unit} 2>&1; sleep 2; ` +
+    `if systemctl is-active --quiet ${unit}; then echo active; else ` +
+    `echo '${nocaps}' | sudo sh -c 'base64 -d > ${nocapsPath} && chmod 0644 ${nocapsPath}'; ` +
+    `sudo systemctl daemon-reload 2>/dev/null; sudo systemctl reset-failed ${unit} 2>/dev/null; ` +
+    `sudo systemctl restart ${unit} 2>&1; sleep 1; ` +
+    `if systemctl is-active --quiet ${unit}; then echo active-nocaps; else sudo rm -f ${nocapsPath}; systemctl is-active ${unit}; fi; ` +
+    `fi; ` +
+    `else echo "no-unit"; fi`
+  );
+}
+
 /** Upload bundle if needed, then enable/restart the recipe-installed systemd unit. */
 export async function syncGenieStatsOnVm(
   connection: SshConnectionConfig,
@@ -248,17 +310,15 @@ export async function syncGenieStatsOnVm(
   }
   const session = await connectSsh(connection, { timeoutMs: 30_000 });
   try {
-    const out = await session.exec(
-      `sudo systemctl daemon-reload 2>/dev/null; ` +
-        `if systemctl list-unit-files ${GENIE_STATS_SYSTEMD_UNIT} 2>/dev/null | grep -q ${GENIE_STATS_SYSTEMD_UNIT}; then ` +
-        `sudo systemctl enable ${GENIE_STATS_SYSTEMD_UNIT} 2>/dev/null; ` +
-        `sudo systemctl restart ${GENIE_STATS_SYSTEMD_UNIT} 2>&1; ` +
-        `systemctl is-active ${GENIE_STATS_SYSTEMD_UNIT}; ` +
-        `else echo "no-unit"; fi`,
-    );
+    const out = await session.exec(buildStatsRestartCommand());
     const line = out.trim().split("\n").pop()?.trim() ?? "";
     if (line === "active") {
       onProgress?.("genie-stats service active");
+    } else if (line === "active-nocaps") {
+      onProgress?.(
+        "genie-stats service active, but this server refused its capabilities (old systemd or a container): " +
+          "it runs without them, so sshd settings and port owners stay blank",
+      );
     } else if (line === "no-unit") {
       onProgress?.("genie-stats unit not installed (re-run Genie Standard Setup)");
     } else {

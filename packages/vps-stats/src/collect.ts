@@ -52,65 +52,132 @@ async function readDisk(): Promise<{ diskUsedBytes: number; diskTotalBytes: numb
   }
 }
 
+/** Warn on stderr (the journal) about one problem, but only when the text
+ *  differs from the last one said for that topic: a persistent failure is one
+ *  line, not one every tick. Pass null when the problem is gone, so it is said
+ *  again if it comes back. Never pass a command's output, only the reason. */
+const lastWarned = new Map<string, string>();
+function warnOnChange(topic: string, message: string | null): void {
+  if (message === null) {
+    lastWarned.delete(topic);
+    return;
+  }
+  if (lastWarned.get(topic) === message) return;
+  lastWarned.set(topic, message);
+  process.stderr.write(`[genie-stats-daemon] ${message}\n`);
+}
+
+/** A short reason for a failed child process: its exit code or errno and the
+ *  first line of its stderr (error text, not the config it would have printed). */
+function failureReason(err: unknown): string {
+  const e = err as { code?: unknown; stderr?: unknown; message?: unknown };
+  const code = typeof e.code === "string" || typeof e.code === "number" ? String(e.code) : "";
+  const stderr = typeof e.stderr === "string" ? (e.stderr.split("\n").find((l) => l.trim()) ?? "").trim() : "";
+  const text = stderr || (typeof e.message === "string" ? (e.message.split("\n")[0] ?? "") : "");
+  return [code && `exit/errno ${code}`, text.slice(0, 160)].filter(Boolean).join(": ") || "unknown error";
+}
+
+export interface SsListeners {
+  allPorts: Set<number>;
+  externalPorts: Set<number>;
+  /** pid -> its listening ports, comma-separated. A socket several processes
+   *  share (ss lists every owner) is credited to each of them. */
+  pidPorts: Map<number, string>;
+  /** Listening sockets, and how many of them ss showed no owner for. */
+  sockets: number;
+  unowned: number;
+}
+
+/** Parse `ss -tlnp` output. */
+export function parseSsListeners(ssOut: string): SsListeners {
+  const r: SsListeners = {
+    allPorts: new Set(),
+    externalPorts: new Set(),
+    pidPorts: new Map(),
+    sockets: 0,
+    unowned: 0,
+  };
+  for (const line of ssOut.trim().split("\n")) {
+    const cols = line.trim().split(/\s+/);
+    if (cols.length < 5) continue;
+    const localAddr = cols[3];
+    const portMatch = localAddr.match(/:(\d+)$/);
+    if (!portMatch) continue;
+    const port = parseInt(portMatch[1], 10);
+    r.sockets++;
+    r.allPorts.add(port);
+    const isExternal =
+      localAddr.startsWith("0.0.0.0:") ||
+      localAddr.startsWith("*:") ||
+      localAddr.startsWith("[::]:") ||
+      localAddr.startsWith(":::");
+    if (isExternal) r.externalPorts.add(port);
+    const pids = [...line.matchAll(/pid=(\d+)/g)].map((m) => parseInt(m[1], 10));
+    if (pids.length === 0) r.unowned++;
+    for (const pid of pids) {
+      const have = r.pidPorts.get(pid)?.split(",") ?? [];
+      if (!have.includes(String(port))) r.pidPorts.set(pid, [...have, String(port)].join(","));
+    }
+  }
+  return r;
+}
+
+/** How many of the busiest processes to send, and how many more may be added
+ *  because they own a listening port. Together at most ~100 rows (~15 KB), well
+ *  inside the manager's 64 KB postback limit. */
+export const TOP_PROCESSES = 50;
+export const MAX_PORT_PROCESSES = 50;
+
+/** `rows` come sorted by CPU, busiest first: keep the first TOP_PROCESSES, plus
+ *  (up to MAX_PORT_PROCESSES, busiest first) the later ones that own a port. */
+export function selectProcesses(rows: VpsProcessInfo[]): VpsProcessInfo[] {
+  const top = rows.slice(0, TOP_PROCESSES);
+  const extra = rows.slice(TOP_PROCESSES).filter((p) => p.port !== "").slice(0, MAX_PORT_PROCESSES);
+  return [...top, ...extra];
+}
+
 async function readProcessesAndPorts(): Promise<{
   processes: VpsProcessInfo[];
   openPorts: number[];
   externalPorts: number[];
 }> {
-  const pidPortMap = new Map<number, string>();
-  const externalPortSet = new Set<number>();
-  const allPortSet = new Set<number>();
-
+  let listeners = parseSsListeners("");
   try {
     const { stdout: ssOut } = await execFileAsync("ss", ["-tlnp"], { maxBuffer: 512 * 1024 });
-    for (const line of ssOut.trim().split("\n")) {
-      const cols = line.trim().split(/\s+/);
-      if (cols.length < 5) continue;
-      const localAddr = cols[3];
-      const portMatch = localAddr.match(/:(\d+)$/);
-      const pidMatch = line.match(/pid=(\d+)/);
-      if (portMatch) {
-        const port = parseInt(portMatch[1], 10);
-        allPortSet.add(port);
-        const isExternal =
-          localAddr.startsWith("0.0.0.0:") ||
-          localAddr.startsWith("*:") ||
-          localAddr.startsWith("[::]:") ||
-          localAddr.startsWith(":::");
-        if (isExternal) externalPortSet.add(port);
-        if (pidMatch) {
-          const pid = parseInt(pidMatch[1], 10);
-          const existing = pidPortMap.get(pid);
-          pidPortMap.set(pid, existing ? `${existing},${port}` : String(port));
-        }
-      }
-    }
-  } catch {
-    // ss may be missing or require privileges
+    listeners = parseSsListeners(ssOut);
+    // Without root or CAP_SYS_PTRACE (+ CAP_DAC_READ_SEARCH) ss lists only the
+    // sockets of this daemon's own user without a Process column for the rest.
+    warnOnChange(
+      "ss",
+      listeners.unowned > 0
+        ? "ss -tlnp: some listening sockets show no owner process (needs root, or CAP_SYS_PTRACE and CAP_DAC_READ_SEARCH); their ports are sent without a process"
+        : null,
+    );
+  } catch (err) {
+    warnOnChange("ss", `ss -tlnp failed: ${failureReason(err)}; no ports or port owners sent`);
   }
 
-  const processes: VpsProcessInfo[] = [];
+  const rows: VpsProcessInfo[] = [];
   try {
     const { stdout: psOut } = await execFileAsync(
       "ps",
       ["-eo", "pid=,ppid=,user=,pcpu=,rss=,comm=", "--sort=-pcpu"],
       { maxBuffer: 256 * 1024 },
     );
-    const lines = psOut.trim().split("\n").slice(0, 50);
-    for (const line of lines) {
+    for (const line of psOut.trim().split("\n")) {
       if (!line.trim()) continue;
       const parts = line.trim().split(/\s+/);
       if (parts.length < 6) continue;
       const pid = parseInt(parts[0], 10);
       if (Number.isNaN(pid)) continue;
-      processes.push({
+      rows.push({
         pid,
         ppid: parseInt(parts[1], 10) || 0,
         user: parts[2],
         cpu: parseFloat(parts[3]) || 0,
         mem: Math.round((parseInt(parts[4], 10) || 0) / 1024 * 10) / 10,
         name: parts.slice(5).join(" "),
-        port: pidPortMap.get(pid) || "",
+        port: listeners.pidPorts.get(pid) || "",
       });
     }
   } catch {
@@ -118,9 +185,9 @@ async function readProcessesAndPorts(): Promise<{
   }
 
   return {
-    processes,
-    openPorts: [...allPortSet].sort((a, b) => a - b),
-    externalPorts: [...externalPortSet].sort((a, b) => a - b),
+    processes: selectProcesses(rows),
+    openPorts: [...listeners.allPorts].sort((a, b) => a - b),
+    externalPorts: [...listeners.externalPorts].sort((a, b) => a - b),
   };
 }
 
@@ -140,12 +207,15 @@ let cachedSshdConfigAt = 0;
 
 /** Read effective sshd settings from `sshd -T` (authoritative — folds in the
  *  built-in defaults). One fork covers MaxStartups + ClientAlive*. Best-effort;
- *  needs root, which the stats daemon has. */
+ *  needs to read /etc/ssh (root-only drop-ins) and the host keys, which the
+ *  daemon (User=genie) gets from CAP_DAC_READ_SEARCH in its unit; without it
+ *  the three values are null and the reason is logged. */
 async function readSshdConfig(): Promise<SshdConfigSnapshot> {
   if (cachedSshdConfig && Date.now() - cachedSshdConfigAt < SSHD_CONFIG_TTL_MS) {
     return cachedSshdConfig;
   }
   const empty: SshdConfigSnapshot = { maxStartups: null, clientAliveInterval: null, clientAliveCountMax: null };
+  const reasons: string[] = [];
   for (const bin of ["/usr/sbin/sshd", "sshd"]) {
     try {
       const { stdout } = await execFileAsync(bin, ["-T"], { maxBuffer: 256 * 1024 });
@@ -165,11 +235,20 @@ async function readSshdConfig(): Promise<SshdConfigSnapshot> {
         clientAliveCountMax: numOf("clientalivecountmax"),
       };
       cachedSshdConfigAt = Date.now();
+      warnOnChange("sshd", null);
       return cachedSshdConfig;
-    } catch {
-      // try next candidate
+    } catch (err) {
+      // try next candidate; a missing binary is the less telling reason
+      const reason = failureReason(err);
+      if ((err as { code?: unknown }).code === "ENOENT") reasons.push(reason);
+      else reasons.unshift(reason);
     }
   }
+  warnOnChange(
+    "sshd",
+    `sshd -T failed (${reasons[0] ?? "unknown error"}); sshd MaxStartups/ClientAlive values are sent as null ` +
+      "(needs root, or CAP_DAC_READ_SEARCH to read the root-only config and host keys)",
+  );
   // Couldn't read sshd at all — cache the empty result under the same TTL so we
   // don't fork a doomed `sshd -T` every tick on a VM where it isn't available.
   cachedSshdConfig = empty;
@@ -186,7 +265,8 @@ async function readSshdConfig(): Promise<SshdConfigSnapshot> {
  *  `ssh@.service` units, so a unit filter silently under-counts (a false zero).
  *  `past MaxStartups` is an unmistakable sshd string, so a journal-wide grep is
  *  both safe (no false positives) and robust across all those modes. The daemon
- *  runs as root, so it can read the whole journal. */
+ *  runs as genie, so it sees the system journal only through CAP_DAC_READ_SEARCH
+ *  (or the adm / systemd-journal group); otherwise this counts 0. */
 async function readMaxStartupsDrops(sinceSec: number | null, untilSec: number): Promise<number> {
   if (sinceSec == null) return 0;
   try {

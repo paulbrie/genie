@@ -121,7 +121,7 @@ lands in the DB is fully-resolved bash. The helpers are:
 
 * [Genie Standard Setup](./genie-standard.md) — the baseline recipe applied to
   every VPS (the `genie` deploy user, Docker, Node 24, Claude Code, and the
-  `genie-stats` service).
+  `genie-stats` service, which runs as `genie` with two capabilities rather than as root).
 
 # Citations
 
