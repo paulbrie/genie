@@ -811,6 +811,7 @@ The manager also serves plain HTTP on the same port:
 | `/api/mail/inbound/<secret>` | POST | SendGrid Inbound Parse delivers mail for the Mail domain (multipart; the path secret is the auth). 5xx makes SendGrid retry; re-deliveries are de-duplicated by Message-ID. |
 | `/api/public/doc/:publicKey` | GET | Public doc JSON |
 | `/api/public/invite/:token` | GET | Invite preview |
+| `/api/public/mail/spiridush-wisp-1.gif` | GET, HEAD | The blinking wisp of mail a server signs (`packages/manager/assets/mail/`, made by `npm run mail:wisp-gif`). No auth; `Cache-Control: public, max-age=31536000, immutable`, so a new look gets a new file name. |
 | `/api/debug/server-logs?source=errors\|manager\|all&tail=N` | GET | In-memory log buffers. Accepts a superadmin JWT, or `GENIE_DEBUG_SECRET` as a Bearer token or in the `X-Genie-Debug-Key` header. |
 
 CORS is `*` for GET/OPTIONS.
@@ -909,7 +910,7 @@ a per-instance bearer token:
 | `genie-security` | Run and read security scans |
 | `genie-notify` | Send email and chat notifications |
 | `genie-storage` | S3-compatible object storage (put/list/get/delete, presigned URLs) |
-| `genie-mail` | The server's own mailbox on the Genie mail domain (`<project>@<domain>`, made on first use): list, read, wait for, send and reply to mail, within per-server sending limits |
+| `genie-mail` | The server's own mailbox on the Genie mail domain (`<project>@<domain>`, made on first use): list, read, wait for, send and reply to mail, within per-server sending limits; `signature: "chief_of_staff"` has the manager sign it `Spiridush (Chief of Staff) on <server's host>`, with the wisp in the HTML |
 | `genie-browser` | Drive your Chrome tabs through the extension (see [`docs/MCPD.md`](docs/MCPD.md)) |
 
 ### Agents

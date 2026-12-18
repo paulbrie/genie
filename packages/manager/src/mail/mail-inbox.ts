@@ -43,6 +43,7 @@ import {
   type MessageRow,
   type ServerMailbox,
 } from "./mail-service.js";
+import type { MailSignature } from "./mail-signature.js";
 import type { MailVerdict } from "./mail-verify.js";
 
 // ─── Cursor (pure) ──────────────────────────────────────────────────────────
@@ -231,6 +232,8 @@ export interface RespondInput {
   text: string;
   /** The caller's key for this answer: the same key never sends twice. */
   key: string;
+  /** The manager's signature under the text (mail-signature.ts), or none. */
+  signature?: MailSignature | null;
 }
 
 /** Addresses that answer by themselves or never read: bounces, lists, no-reply (RFC 3834 section 2). */
@@ -252,8 +255,12 @@ function oneLine(s: string, max: number): string {
   return s.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, " ").replace(/\s+/g, " ").trim().slice(0, max);
 }
 
-export function fingerprint(input: Pick<RespondInput, "messageId" | "to" | "text">): string {
-  return createHash("sha256").update(JSON.stringify([input.messageId.toLowerCase(), normalizeAddress(input.to), input.text])).digest("hex");
+/** What a key stands for: the message, the address, the text, and who signs
+ *  (only when someone does, so a key claimed before signatures still matches). */
+export function fingerprint(input: Pick<RespondInput, "messageId" | "to" | "text" | "signature">): string {
+  const parts = [input.messageId.toLowerCase(), normalizeAddress(input.to), input.text];
+  if (input.signature) parts.push(`signed:${input.signature.kind}`);
+  return createHash("sha256").update(JSON.stringify(parts)).digest("hex");
 }
 
 const refuse = (refused: RespondRefusal, reason: string, messageId?: string | null): RespondOutcome => ({ sent: false, refused, reason, ...(messageId !== undefined ? { messageId } : {}) });
@@ -368,7 +375,7 @@ export async function respondToSender(box: ServerMailbox, input: RespondInput): 
       cc: [],
       subject: replySubject(oneLine(parent.subject, 900) || "(no subject)"),
       text: input.text,
-    }, null, { headers: { ...RESPONSE_HEADERS }, markParentRead: false });
+    }, null, { headers: { ...RESPONSE_HEADERS }, markParentRead: false, signature: input.signature ?? null });
   } catch (err: unknown) {
     // After SendGrid was called (deliver catches its errors): it may have gone. The claim stays "sending".
     const why = err instanceof Error ? err.message : String(err);

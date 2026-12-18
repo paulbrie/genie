@@ -17,17 +17,28 @@
 // `structuredContent` (and the same JSON as text), and they aren't in
 // tools/list, so agents' tool lists stay as they were; the admin calls them by
 // name. Nothing changes for a server until something calls them.
+//
+// Mail sent goes as the caller's text, and the same text escaped as HTML; no
+// caller sends HTML. `signature: "chief_of_staff"` on mail_send, mail_reply and
+// mail_respond has the manager sign it (mail/mail-signature.ts): "Spiridush
+// (Chief of Staff) on <the server>", the server named from the token's own
+// instance, and the wisp in the HTML part.
 
 import { randomBytes } from "node:crypto";
 import { type JsonRpcRequest, jsonRpcResponse, jsonRpcError, isNotification, initializeResult } from "./mcp-jsonrpc.js";
+import { mcpRestBaseUrl } from "./mcp-config-merge.js";
 import * as mail from "../mail/mail-service.js";
 import { isValidAddress, parseRecipientList, replySubject, type MailAddress } from "../mail/mail-format.js";
 import { decodeCursor, encodeCursor, listInbox, respondToSender, type InboxMessage, type RespondOutcome } from "../mail/mail-inbox.js";
+import { buildSignature, serverPlace, signatureKind, signatureLine, SIGNATURE_KINDS, type MailSignature } from "../mail/mail-signature.js";
 
 export interface MailMcpContext {
   server: mail.ServerRef;
   /** A mailbox changed: refresh the Mail panels that show it. */
   onMailChanged: (mailboxId: string) => void;
+  /** The manager's public URL, where signed mail's wisp is fetched from
+   *  (default: mcpRestBaseUrl(), the URL servers reach it at). */
+  publicBaseUrl?: string;
 }
 
 const MAX_BODY_CHARS = 20_000;
@@ -50,6 +61,13 @@ export function newToken(): string {
 const recipientsSchema = {
   anyOf: [{ type: "string" }, { type: "array", items: { type: "string" } }],
   description: 'Addresses: "a@x.com", "Bob <b@y.com>", or a comma-separated list',
+};
+
+const signatureSchema = {
+  type: "string",
+  enum: SIGNATURE_KINDS,
+  description:
+    'Have Genie sign it: "chief_of_staff" adds "Spiridush (Chief of Staff) on <this server>" under the text, with the Spiridush wisp in the HTML version. Genie writes it and names the server: don\'t sign the text yourself. Leave out for no signature',
 };
 
 const TOOLS = [
@@ -99,7 +117,7 @@ const TOOLS = [
   },
   {
     name: "mail_send",
-    description: "Send a new email (plain text) from this server's address. Sending is limited per hour and per day; mail_address says what's left.",
+    description: "Send a new email from this server's address: your text as written (plain text, with the same in simple HTML), signed by Genie if you ask. Sending is limited per hour and per day; mail_address says what's left.",
     inputSchema: {
       type: "object",
       properties: {
@@ -107,6 +125,7 @@ const TOOLS = [
         cc: recipientsSchema,
         subject: { type: "string" },
         text: { type: "string", description: "The body, plain text" },
+        signature: signatureSchema,
       },
       required: ["to", "subject", "text"],
     },
@@ -126,6 +145,7 @@ const TOOLS = [
           enum: ["from", "reply_to"],
           description: 'Only when the message has a Reply-To other than its From: "from" answers the sender, "reply_to" the Reply-To address',
         },
+        signature: signatureSchema,
       },
       required: ["message_id", "text"],
     },
@@ -171,7 +191,7 @@ export const ADMIN_TOOLS = [
   {
     name: "mail_respond",
     description:
-      "Answer a received message's verified sender, in its thread, with Auto-Submitted: auto-replied. Only to the From address the manager's check verified (name it in to), never Reply-To or Cc; refused when the sender isn't verified. The same idempotency_key never sends twice.",
+      "Answer a received message's verified sender, in its thread, with Auto-Submitted: auto-replied. Only to the From address the manager's check verified (name it in to), never Reply-To or Cc; refused when the sender isn't verified. The same idempotency_key never sends twice. signature has the manager sign it.",
     inputSchema: {
       type: "object",
       properties: {
@@ -179,6 +199,7 @@ export const ADMIN_TOOLS = [
         to: { type: "string", description: "The address it goes to: must be the message's verified sender" },
         text: { type: "string", description: "The answer, plain text" },
         idempotency_key: { type: "string", description: "8 to 200 of A-Z a-z 0-9 . _ : -, one per answer" },
+        signature: signatureSchema,
       },
       required: ["message_id", "to", "text", "idempotency_key"],
     },
@@ -426,6 +447,18 @@ function uuidArg(args: Record<string, unknown>, name: string): string {
   return v;
 }
 
+/** The signature a call asks for (throws on an unknown one), made here: the
+ *  server named from what the manager knows of the token's instance. */
+function signatureFor(v: unknown, box: mail.ServerMailbox, ctx: MailMcpContext): MailSignature | null {
+  const kind = signatureKind(v);
+  return kind ? buildSignature(kind, serverPlace(ctx.server.publicHost, box), ctx.publicBaseUrl ?? mcpRestBaseUrl()) : null;
+}
+
+/** "; signed …" for a tool's answer, when it was. */
+function signedNote(sig: MailSignature | null): string {
+  return sig ? `; signed "${signatureLine(sig)}"` : "";
+}
+
 function recipients(v: unknown): MailAddress[] {
   if (v === undefined || v === null || v === "") return [];
   if (typeof v !== "string" && !(Array.isArray(v) && v.every((x) => typeof x === "string"))) {
@@ -497,15 +530,16 @@ async function runTool(name: string, args: Record<string, unknown>, ctx: MailMcp
     }
 
     case "mail_send": {
+      const signature = signatureFor(args.signature, box, ctx);
       const { message } = await mail.sendServerMail(box, {
         to: recipients(args.to),
         cc: recipients(args.cc),
         subject: str(args.subject),
         text: typeof args.text === "string" ? args.text : "",
-      });
+      }, { signature });
       ctx.onMailChanged(box.id);
       if (message.status === "failed") return fail(`Not sent: ${message.error ?? "unknown error"}`);
-      return ok(`Sent from ${box.address} to ${[...message.to, ...message.cc].map(formatAddress).join(", ")} (message id ${message.id}, thread ${message.threadId}).`);
+      return ok(`Sent from ${box.address} to ${[...message.to, ...message.cc].map(formatAddress).join(", ")} (message id ${message.id}, thread ${message.threadId}${signedNote(signature)}).`);
     }
 
     case "mail_reply": {
@@ -513,6 +547,7 @@ async function runTool(name: string, args: Record<string, unknown>, ctx: MailMcp
       if (!parent) return fail(`No message ${str(args.message_id)} in ${box.address}`);
       const sendTo = args.send_to === "from" || args.send_to === "reply_to" ? args.send_to : undefined;
       if (args.send_to !== undefined && sendTo === undefined) return fail('send_to must be "from" or "reply_to"');
+      const signature = signatureFor(args.signature, box, ctx);
       const who = replyRecipients(parent, box.address, args.reply_all === true, sendTo);
       if ("ask" in who) return fail(who.ask);
       const { to, cc } = who;
@@ -523,10 +558,10 @@ async function runTool(name: string, args: Record<string, unknown>, ctx: MailMcp
         subject: replySubject(parent.subject || "(no subject)"),
         text: typeof args.text === "string" ? args.text : "",
         replyToMessageId: parent.id,
-      });
+      }, { signature });
       ctx.onMailChanged(box.id);
       if (message.status === "failed") return fail(`Not sent: ${message.error ?? "unknown error"}`);
-      return ok(`Replied to ${[...message.to, ...message.cc].map(formatAddress).join(", ")} (message id ${message.id}, thread ${message.threadId}).`);
+      return ok(`Replied to ${[...message.to, ...message.cc].map(formatAddress).join(", ")} (message id ${message.id}, thread ${message.threadId}${signedNote(signature)}).`);
     }
 
     case "mail_mark": {
@@ -567,7 +602,13 @@ async function runTool(name: string, args: Record<string, unknown>, ctx: MailMcp
       if (text.length > MAX_RESPOND_CHARS) return refused(`text is longer than ${MAX_RESPOND_CHARS} characters`);
       const key = typeof args.idempotency_key === "string" ? args.idempotency_key : "";
       if (!KEY_RE.test(key)) return refused("idempotency_key must be 8 to 200 of A-Z a-z 0-9 . _ : -");
-      const outcome = await respondToSender(box, { messageId, to, text, key });
+      let signature: MailSignature | null;
+      try {
+        signature = signatureFor(args.signature, box, ctx);
+      } catch (err: unknown) {
+        return refused(err instanceof Error ? err.message : String(err));
+      }
+      const outcome = await respondToSender(box, { messageId, to, text, key, signature });
       // A copy was stored (sent, or refused by SendGrid): open Mail panels refresh.
       if ((outcome.sent && !outcome.repeated) || (!outcome.sent && outcome.refused === "send_failed" && outcome.messageId)) ctx.onMailChanged(box.id);
       return data(respondJson(outcome), !outcome.sent);

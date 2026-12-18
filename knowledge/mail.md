@@ -1,10 +1,10 @@
 ---
 type: Architecture Concept
 title: Mail (@domain mailboxes)
-description: How Genie hosts real mailboxes on a domain (e.g. @spiridu.sh) while running on Railway, which can't do SMTP — SendGrid on both sides, a path-secret webhook, its own DKIM check of each sender, per-user mailboxes plus a superadmin catch-all, a mailbox per server for its agents (genie-mail) and its admin (mail_inbox, mail_respond), and threading.
+description: How Genie hosts real mailboxes on a domain (e.g. @spiridu.sh) while running on Railway, which can't do SMTP — SendGrid on both sides, a path-secret webhook, its own DKIM check of each sender, per-user mailboxes plus a superadmin catch-all, a mailbox per server for its agents (genie-mail) and its admin (mail_inbox, mail_respond), mail the manager signs for a server (the blinking wisp), and threading.
 resource: https://github.com/paulbrie/genie/blob/main/packages/manager/src/mail/mail-service.ts
-tags: [mail, email, sendgrid, namecheap, dns, webhook, railway, mcp, genie-mail, dkim]
-timestamp: 2026-12-17T00:00:00Z
+tags: [mail, email, sendgrid, namecheap, dns, webhook, railway, mcp, genie-mail, dkim, signature]
+timestamp: 2026-12-18T00:00:00Z
 ---
 
 The **Mail** panel gives Genie users real mailboxes on a domain Genie owns
@@ -127,6 +127,11 @@ mailbox, or any address on the domain for a superadmin), sends through
 SendGrid with click/open tracking off, and stores a copy with status
 `sent`/`failed`. A failure is surfaced in the composer, not thrown away.
 
+Every outgoing mail is `multipart/alternative`: the text as written, and the
+same text escaped as HTML (`textToHtml`: a `pre-wrap` div, line breaks as
+`<br/>`). Nobody sends HTML of their own, neither the Mail panel nor a server;
+the only other markup is the manager's signature ([Signed mail](#signed-mail)).
+
 # Server mailboxes (genie-mail)
 
 Every server (a project's VpsInstance, i.e. a Spiridus instance) gets its own
@@ -147,7 +152,9 @@ address, for the agents running on it:
 - **Tools**: `mail_address`, `mail_list`, `mail_read`, `mail_wait` (polls for
   a matching message, one that came before the call included: verification
   codes), `mail_send`, `mail_reply`, `mail_mark`, `mail_attachment`; and,
-  unlisted, the admin's `mail_inbox` and `mail_respond` (below).
+  unlisted, the admin's `mail_inbox` and `mail_respond` (below). `mail_send`,
+  `mail_reply` and `mail_respond` take an optional `signature`
+  ([Signed mail](#signed-mail)).
 - **Limits** (`sendServerMail`): 20 sends an hour, 100 a day, 10 recipients a
   message (`MAIL_SERVER_*` env), counted from the mailbox's outgoing rows, failed
   ones included. Every server shares one SendGrid account, so one agent mailing
@@ -223,7 +230,7 @@ depends on clocks or on Postgres transaction ids, which a dump and restore
 would start again: mail arriving in the same millisecond, attachments stored
 late and concurrent callers are each listed once.
 
-**`mail_respond {message_id, to, text, idempotency_key}`** answers a received
+**`mail_respond {message_id, to, text, idempotency_key, signature?}`** answers a received
 message's sender in its thread (`Re:` subject, In-Reply-To, References), from
 the server's address, with `Auto-Submitted: auto-replied` (RFC 3834) and
 `X-Auto-Response-Suppress: All`, plain text up to 20,000 characters. It goes to
@@ -248,8 +255,10 @@ concurrent calls can't all pass the counts. The same key again answers what
 the first call did: `{ sent: true, repeated: true, … }`, or `send_failed` with
 SendGrid's error (not tried again with that key), or `in_doubt` when the first
 stopped midway ("may have gone": not sent again). The same key with another
-message, address or text: `key_reused`. A refusal before the claim (limits,
-suspension) leaves the key free.
+message, address or text, or signed where the first wasn't (or the other way
+round): `key_reused`. A refusal before the claim (limits, suspension) leaves
+the key free. An unsigned answer's fingerprint is as it was before signatures,
+so keys claimed then still match.
 
 Migration `mail_inbox` (boot, additive): `mail_messages.text_from_html`,
 `mail_messages.inbox_seq` with a unique index per mailbox and a partial index
@@ -261,6 +270,52 @@ writes these columns in every mail query: a manager live without the migration
 (it runs at boot; a failure is logged and the manager starts anyway) fails
 every mail query, and SendGrid retries the posts for 3 days, so nothing is lost
 once the migration runs.
+
+## Signed mail
+
+`mail_send`, `mail_reply` and `mail_respond` take `signature:
+"chief_of_staff"` (the only kind for now; anything else is refused and nothing
+is sent). The manager then adds, under the caller's text,
+`Spiridush (Chief of Staff) on box.cloud.example.com`, the server named as
+below (`mail/mail-signature.ts`):
+
+- in the text part, after the usual `-- ` line;
+- in the HTML part, a one-row table under the escaped text: the wisp (13 × 20 px,
+  `alt="Spiridush wisp"`) and the line, with no colours of its own, so it takes
+  the client's text colour on a light or a dark ground.
+
+Callers pass no HTML and no words for it: the role comes from the fixed kind,
+and the server is named by what the manager knows of the **token's own
+instance**, never by the call: the host of its public origin
+(`instancePublicOrigin`: the SSO origin a project manager set, else the domain
+attached to it, as in the server's `.genie-instance.json`), else its mailbox's
+display name (the project, and the server's label when it has several). The
+stored copy keeps the text sent, signature included; the thread's snippet stays
+the words. For `mail_respond`, the kind is part of the key's fingerprint.
+
+**The wisp** is `GET /api/public/mail/spiridush-wisp-1.gif`
+(`mail/mail-assets.ts`), at the manager's public URL (`mcpRestBaseUrl()`:
+`VPS_MANAGER_URL`, a public `MANAGER_URL`, else `https://api.genie.teleporthq.ai`;
+with none usable as http(s), the line goes alone). No auth, `Cache-Control:
+public, max-age=31536000, immutable`, an ETag. It is the same URL in every mail
+and nothing is kept about who fetched it, so it can't tell who opened what.
+The file is `packages/manager/assets/mail/spiridush-wisp-1.gif`, written by
+`npm run mail:wisp-gif` from `mail/wisp-gif.ts`: pure, no image library, the
+same bytes every run (a test checks the file is what it makes, and decodes it).
+The brand's body path and eyes (genie-local `admin/src/brand/spiridus.ts`) and
+its blink (`sp-blink`: a double blink, 1.5 s after it shows and then every
+5 s), in the brand's Deep wish (#8839ef) with white eyes, which reads on a
+white page and a dark one (the admin's black logo wouldn't). 39 × 60 px (3 times
+as shown), 13 frames, about 1 KB; the outline is hard (GIF has no partial
+transparency: a blended edge would show a halo on the other ground), and the
+client's scaling smooths it. A new look takes a new file name: mail already sent
+keeps asking for the old one, which stays.
+
+Known limits: many clients don't load remote images until the reader allows
+it (Outlook, Apple Mail with Protect Mail Activity, Gmail for some senders):
+the line shows alone, or with the alt text in a broken-image box. Outlook on
+Windows shows only the first frame (the wisp, eyes open). Gmail fetches it
+through its image proxy.
 
 # Domain setup (Mail → Setup)
 

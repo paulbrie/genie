@@ -80,6 +80,7 @@ import { handleRecipesMessage } from "./handlers/recipes-handler.js";
 import { handleKnowledgeMessage } from "./handlers/knowledge-handler.js";
 import { handleMailMessage } from "./handlers/mail-handler.js";
 import { handleMailInbound, MAIL_INBOUND_PATH_RE } from "./mail/mail-inbound-route.js";
+import { handleMailAsset } from "./mail/mail-assets.js";
 import { mailboxAudience } from "./mail/mail-service.js";
 
 import { handleClaudePluginsMessage } from "./handlers/claude-plugins-handler.js";
@@ -1335,6 +1336,9 @@ export async function createServer(): Promise<WebSocketServer> {
       });
       return;
     }
+
+    // The wisp signed mail shows (public, cached a year; mail/mail-assets.ts).
+    if (handleMailAsset(req, res)) return;
 
     // genie-* MCP services over REST: the VM's Claude reaches these directly
     // over HTTPS with its per-instance bearer token (no reverse tunnels). The

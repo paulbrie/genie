@@ -24,7 +24,8 @@
     "start:renderer": "npm run start -w @genie/renderer",
     "manager": "npx tsx packages/manager/src/index.ts",
     "knowledge:export": "npx tsx packages/manager/src/scripts/export-knowledge.ts",
-    "knowledge:import": "npx tsx packages/manager/src/scripts/import-knowledge.ts"
+    "knowledge:import": "npx tsx packages/manager/src/scripts/import-knowledge.ts",
+    "mail:wisp-gif": "npx tsx packages/manager/src/scripts/make-wisp-gif.ts"
   },
   "devDependencies": {
     "concurrently": "^9.2.1"

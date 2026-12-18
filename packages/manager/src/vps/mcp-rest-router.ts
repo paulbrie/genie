@@ -19,6 +19,7 @@ import { handleSecurityMcpRequest } from "./mcp-security-server.js";
 import { handleNotifyMcpRequest } from "./mcp-notify-server.js";
 import { handleStorageMcpRequest } from "./mcp-storage-server.js";
 import { handleMailMcpRequest } from "./mcp-mail-server.js";
+import { instancePublicOrigin } from "./vps-sso-origin.js";
 
 /** The genie-* services served over REST. Mirrors MCP_REST_SERVICES in
  *  mcp-config-merge.ts (the set written into the VM's .mcp.json). */
@@ -84,7 +85,8 @@ function dispatch(
 }
 
 /** Mail needs the project's name and the instance's label, which name the
- *  server's mailbox when it's made. */
+ *  server's mailbox when it's made, and the server's public host, which names
+ *  it in signed mail: the token's own instance, never what the caller says. */
 async function handleMailMcpRequest2(
   parsed: JsonRpcRequest,
   projectId: string,
@@ -96,6 +98,13 @@ async function handleMailMcpRequest2(
   if (!project || !instance) {
     return jsonRpcError(parsed.id, -32000, "VPS instance not found for this token");
   }
+  let publicHost: string | null = null;
+  try {
+    const origin = instancePublicOrigin(instance);
+    publicHost = origin ? new URL(origin).hostname : null;
+  } catch {
+    // Not a URL: signed mail names the server by its mailbox instead.
+  }
   return handleMailMcpRequest(parsed, {
     server: {
       projectId,
@@ -103,6 +112,7 @@ async function handleMailMcpRequest2(
       projectName: project.name,
       instanceLabel: instance.label ?? "",
       multiple: project.vpsInstances.length > 1,
+      publicHost,
     },
     onMailChanged: deps.onMailChanged,
   });

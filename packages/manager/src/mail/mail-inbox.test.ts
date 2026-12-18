@@ -5,6 +5,7 @@
 // polling), each server kept to its own mailbox, answers only to the verified
 // sender, the limits, idempotency, and the migration on an old-shape table.
 // SendGrid and the bucket are mocked; signed mail uses keys made here and a stub DNS.
+import { createHash } from "node:crypto";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from "vitest";
@@ -43,6 +44,9 @@ import {
   START,
   type InboxMessage,
 } from "./mail-inbox.js";
+import { textToHtml } from "./mail-format.js";
+import { WISP_GIF_PATH } from "./mail-assets.js";
+import { buildSignature } from "./mail-signature.js";
 import { handleMailMcpRequest, inboxJson } from "../vps/mcp-mail-server.js";
 import { handleMcpRestRequest } from "../vps/mcp-rest-router.js";
 import { ensureStatsToken } from "../vps/stats-token-service.js";
@@ -77,6 +81,17 @@ describe("automatic addresses", () => {
     const a = fingerprint({ messageId: "0B7E8F5E-0000-4000-8000-000000000001", to: "Ana@Corp.com ", text: "Received" });
     expect(a).toBe(fingerprint({ messageId: "0b7e8f5e-0000-4000-8000-000000000001", to: "ana@corp.com", text: "Received" }));
     expect(a).not.toBe(fingerprint({ messageId: "0b7e8f5e-0000-4000-8000-000000000001", to: "ana@corp.com", text: "Received." }));
+  });
+
+  it("fingerprints an unsigned answer as before signatures, and a signed one apart", () => {
+    const input = { messageId: "0b7e8f5e-0000-4000-8000-000000000001", to: "ana@corp.com", text: "Received" };
+    const before = createHash("sha256").update(JSON.stringify([input.messageId, input.to, input.text])).digest("hex");
+    expect(fingerprint(input)).toBe(before);
+    expect(fingerprint({ ...input, signature: null })).toBe(before);
+    expect(fingerprint({ ...input, signature: buildSignature("chief_of_staff", "x.example.com", "https://a.example.com") })).not.toBe(before);
+    // Who signs counts, not where the wisp is fetched or how the server is named.
+    expect(fingerprint({ ...input, signature: buildSignature("chief_of_staff", "x.example.com", "https://a.example.com") }))
+      .toBe(fingerprint({ ...input, signature: buildSignature("chief_of_staff", "Shop Front", "https://b.example.com") }));
   });
 });
 
@@ -182,7 +197,7 @@ describe.skipIf(!isTestDbAvailable())("mail_inbox and mail_respond", () => {
   async function call(name: string, args: Record<string, unknown> = {}, as: mail.ServerRef = server) {
     const res = (await handleMailMcpRequest(
       { id: 1, method: "tools/call", params: { name, arguments: args } },
-      { server: as, onMailChanged: (id) => changed.push(id) },
+      { server: as, onMailChanged: (id) => changed.push(id), publicBaseUrl: "https://api.genie.example.com" },
     )) as { result: { content: { text: string }[]; isError?: boolean; structuredContent?: Record<string, unknown> } };
     return { text: res.result.content[0].text, isError: res.result.isError === true, data: res.result.structuredContent as Record<string, any> };
   }
@@ -549,6 +564,33 @@ describe.skipIf(!isTestDbAvailable())("mail_inbox and mail_respond", () => {
       parentId: id3, recipient: "ana@corp.com", state: "sending",
     });
     expect((await call("mail_respond", { ...args, message_id: id3, idempotency_key: "req-9:received" })).data).toMatchObject({ sent: false, refused: "in_doubt" });
+    expect(sgSend).toHaveBeenCalledTimes(2);
+  });
+
+  it("signs an answer when asked, as the manager names the server; unsigned answers are as before", async () => {
+    const id = await receive();
+    await call("mail_respond", { message_id: id, to: "ana@corp.com", text: "Received <b>", idempotency_key: "req-30:received" });
+    expect(sgSend.mock.calls[0][0]).toMatchObject({ text: "Received <b>", html: textToHtml("Received <b>") });
+
+    const id2 = await receive();
+    const signedServer = { ...server, publicHost: "paul.cloud.example.com" };
+    const args = { message_id: id2, to: "ana@corp.com", text: "Received, request #31\n", idempotency_key: "req-31:received", signature: "chief_of_staff" };
+    const first = await call("mail_respond", args, signedServer);
+    expect(first.data).toMatchObject({ sent: true, repeated: false });
+    const msg = sgSend.mock.calls[1][0] as { text: string; html: string; headers: Record<string, string> };
+    expect(msg.text).toBe("Received, request #31\n\n-- \nSpiridush (Chief of Staff) on paul.cloud.example.com");
+    expect(msg.html).toContain(`${WISP_GIF_PATH}" width="13" height="20" alt="Spiridush wisp"`);
+    expect(msg.html).toContain("<strong>Spiridush</strong> (Chief of Staff) on paul.cloud.example.com");
+    expect(msg.headers).toMatchObject(RESPONSE_HEADERS);
+    // The copy keeps what went; the thread's snippet stays the words.
+    const [, out] = await mail.getThread(box.id, id2);
+    expect(out.text).toBe(msg.text);
+
+    expect((await call("mail_respond", args, signedServer)).data).toEqual({ ...first.data, repeated: true });
+    const { signature: _s, ...unsigned } = args;
+    expect((await call("mail_respond", unsigned, signedServer)).data).toMatchObject({ refused: "key_reused" });
+    expect((await call("mail_respond", { ...args, idempotency_key: "req-32:received", signature: "ceo" })).data)
+      .toEqual({ sent: false, refused: "bad_input", reason: 'signature must be "chief_of_staff", or left out' });
     expect(sgSend).toHaveBeenCalledTimes(2);
   });
 

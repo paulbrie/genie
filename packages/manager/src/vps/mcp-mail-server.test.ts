@@ -12,6 +12,9 @@ const { sgSend } = vi.hoisted(() => ({ sgSend: vi.fn(async (_msg: unknown) => [{
 vi.mock("@sendgrid/mail", () => ({ default: { setApiKey: () => {}, send: sgSend } }));
 
 import * as mail from "../mail/mail-service.js";
+import { textToHtml } from "../mail/mail-format.js";
+import { WISP_GIF_PATH } from "../mail/mail-assets.js";
+import { buildSignature, signHtml } from "../mail/mail-signature.js";
 import * as projectService from "../projects/project-service.js";
 import { cleanLine, formatAddress, formatMessage, formatThreads, handleMailMcpRequest, replyRecipients, senderLine, UNTRUSTED_NOTE } from "./mcp-mail-server.js";
 import { handleMcpRestRequest } from "./mcp-rest-router.js";
@@ -216,7 +219,7 @@ describe.skipIf(!isTestDbAvailable())("genie-mail tools", () => {
   async function call(name: string, args: Record<string, unknown> = {}, as: mail.ServerRef = server) {
     const res = (await handleMailMcpRequest(
       { id: 1, method: "tools/call", params: { name, arguments: args } },
-      { server: as, onMailChanged: (id) => changed.push(id) },
+      { server: as, onMailChanged: (id) => changed.push(id), publicBaseUrl: "https://api.genie.example.com" },
     )) as { result: { content: { text: string }[]; isError?: boolean } };
     return { text: res.result.content[0].text, isError: res.result.isError === true };
   }
@@ -311,34 +314,85 @@ describe.skipIf(!isTestDbAvailable())("genie-mail tools", () => {
     expect((await call("mail_address")).text).toContain("SUSPENDED");
   });
 
+  it("signs mail only when asked, naming the server as the manager knows it; unsigned mail is as before", async () => {
+    const list = (await handleMailMcpRequest({ id: 1, method: "tools/list" }, { server, onMailChanged: () => {} })) as {
+      result: { tools: { name: string; inputSchema: { properties: Record<string, { enum?: string[] }> } }[] };
+    };
+    for (const name of ["mail_send", "mail_reply"]) {
+      expect(list.result.tools.find((t) => t.name === name)!.inputSchema.properties.signature.enum).toEqual(["chief_of_staff"]);
+    }
+
+    const plain = await call("mail_send", { to: "bob@x.com", subject: "Hi", text: "Hello <b>Bob</b>\n" });
+    expect(plain.text).not.toContain("signed");
+    expect(sgSend.mock.calls[0][0]).toMatchObject({ text: "Hello <b>Bob</b>\n", html: textToHtml("Hello <b>Bob</b>\n") });
+
+    const hosted: mail.ServerRef = { ...server, publicHost: "paul.cloud.example.com" };
+    const signed = await call("mail_send", { to: "bob@x.com", subject: "Hi", text: "Hello Bob", signature: "chief_of_staff" }, hosted);
+    expect(signed.text).toContain('; signed "Spiridush (Chief of Staff) on paul.cloud.example.com").');
+    const msg = sgSend.mock.calls[1][0] as { text: string; html: string };
+    expect(msg.text).toBe("Hello Bob\n\n-- \nSpiridush (Chief of Staff) on paul.cloud.example.com");
+    expect(msg.html).toBe(signHtml("Hello Bob", buildSignature("chief_of_staff", "paul.cloud.example.com", "https://api.genie.example.com")));
+    expect(msg.html).toContain(`src="https://api.genie.example.com${WISP_GIF_PATH}"`);
+    const box = await mail.ensureServerMailbox(server);
+    const sentId = signed.text.match(/message id ([0-9a-f-]{36})/)![1];
+    expect((await mail.getMessage(box.id, sentId))!.text).toBe(msg.text);
+    expect((await mail.listThreads(box.id, "sent"))[0].snippet).toBe("Hello Bob");
+
+    // No public host known: the mailbox's name. A reply signs the same way.
+    const { stored: [parent] } = await mail.ingestInbound(inbound(), { check: githubSigned });
+    await call("mail_reply", { message_id: parent.messageId, text: "Thanks", signature: "chief_of_staff" });
+    expect((sgSend.mock.calls[2][0] as { text: string }).text).toBe("Thanks\n\n-- \nSpiridush (Chief of Staff) on Shop Front");
+
+    // Anything else is refused before sending.
+    for (const bad of ["ceo", "Chief of Staff", { role: "Bank" }]) {
+      expect(await call("mail_send", { to: "bob@x.com", subject: "x", text: "x", signature: bad })).toMatchObject({ isError: true, text: 'signature must be "chief_of_staff", or left out' });
+      expect((await call("mail_reply", { message_id: parent.messageId, text: "x", signature: bad })).isError).toBe(true);
+    }
+    expect(sgSend).toHaveBeenCalledTimes(3);
+  });
+
   it("answers POST /api/vps/mcp/mail for the token's own server, until it leaves its project", async () => {
-    const instance = (id: string, label: string) => ({
+    const instance = (id: string, label: string, more: Record<string, string> = {}) => ({
       id,
       label,
       connection: { host: `10.0.0.${id.slice(-1)}`, port: 22, username: "root", privateKeyPath: "" },
       services: [],
+      ...more,
     });
-    const project = await makeProject({ name: "Shop Front", vps: [instance("inst-1", "production"), instance("inst-2", "Staging")] });
+    const project = await makeProject({
+      name: "Shop Front",
+      vps: [instance("inst-1", "production", { domain: "shop.example.com" }), instance("inst-2", "Staging", { domain: "staging.shop.example.com" })],
+    });
     const token = await ensureStatsToken(project.id, "inst-2");
     const deps = { broadcastChatMessage: () => {}, onIssueUpdated: () => {}, onMailChanged: () => {} };
     const srv = http.createServer((req, res) => void handleMcpRestRequest(req, res, "mail", deps));
     await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", resolve));
     const url = `http://127.0.0.1:${(srv.address() as AddressInfo).port}/api/vps/mcp/mail`;
-    const post = (auth: string) =>
+    const post = (auth: string, name = "mail_address", args: Record<string, unknown> = {}) =>
       fetch(url, {
         method: "POST",
         headers: { "content-type": "application/json", accept: "application/json", authorization: auth },
-        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "mail_address", arguments: {} } }),
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
       });
+    const managerUrl = process.env.VPS_MANAGER_URL;
+    process.env.VPS_MANAGER_URL = "https://api.genie.example.com";
     try {
       expect((await post("Bearer not-a-token")).status).toBe(401);
       const body = (await (await post(`Bearer ${token}`)).json()) as { result: { content: { text: string }[] } };
       expect(body.result.content[0].text).toContain('"Shop Front (Staging)" <shop-front-staging@spiridus.sh>');
 
+      // Signed: the token's own server named by the domain the manager has for it, whatever the call says.
+      await post(`Bearer ${token}`, "mail_send", { to: "bob@x.com", subject: "Hi", text: "Hello\non shop.example.com", signature: "chief_of_staff", place: "bank.example.com" });
+      const sent = sgSend.mock.calls[0][0] as { text: string; html: string };
+      expect(sent.text).toBe("Hello\non shop.example.com\n\n-- \nSpiridush (Chief of Staff) on staging.shop.example.com");
+      expect(sent.html).toContain(`src="https://api.genie.example.com${WISP_GIF_PATH}"`);
+
       await projectService.removeVpsInstance(project.id, "inst-2");
       expect(await mail.findServerMailbox(project.id, "inst-2")).toBeNull();
       expect((await post(`Bearer ${token}`)).status).toBe(401);
     } finally {
+      if (managerUrl === undefined) delete process.env.VPS_MANAGER_URL;
+      else process.env.VPS_MANAGER_URL = managerUrl;
       srv.close();
     }
   });

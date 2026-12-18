@@ -1,5 +1,8 @@
 # Genie Knowledge Bundle — Update Log
 
+## 2026-12-18
+* **Update**: [Mail](/mail.md) — signed mail: `signature: "chief_of_staff"` on `mail_send`, `mail_reply` and `mail_respond` has the manager add "Spiridush (Chief of Staff) on" the server's host (the token's own instance, never the caller) in both parts, with the blinking wisp GIF in the HTML, served at `/api/public/mail/spiridush-wisp-1.gif` (cached a year, made by `npm run mail:wisp-gif`); callers still send no HTML.
+
 ## 2026-12-17
 * **Update**: [Mail](/mail.md) — the server's admin gets `mail_inbox` (received mail after a cursor that neither skips nor repeats, the stored verdict as data, nothing marked read) and `mail_respond` (only to the verified From, Auto-Submitted, loop guards, limits, an idempotency key), unlisted to agents; migration `mail_inbox`.
 * **Update**: [Genie Standard Setup](/recipes/genie-standard.md) — the stats daemon keeps only the last three samples in `/run/genie/stats.jsonl` (atomic rename, was appended without end), prints none on stdout when a file or postback is used, and survives a failed write.

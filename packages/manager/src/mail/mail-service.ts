@@ -32,6 +32,7 @@ import {
   type MailAddress,
 } from "./mail-format.js";
 import type { ParsedInbound } from "./mail-inbound.js";
+import { signHtml, signText, type MailSignature } from "./mail-signature.js";
 import { deleteMailAttachment, mailAttachmentUrl, putMailAttachment } from "./mail-storage.js";
 import { checkMail, verdictFor, type DnsResolver, type MailCheck, type MailVerdict } from "./mail-verify.js";
 
@@ -864,10 +865,13 @@ export interface DeliverOptions {
   headers?: Record<string, string>;
   /** A sent reply marks the parent's thread read (default true). */
   markParentRead?: boolean;
+  /** The manager's signature under the text, in both parts (mail-signature.ts). */
+  signature?: MailSignature | null;
 }
 
 /** Send `input` as `from` (already allowed) through SendGrid, and keep the copy
- *  in `box` (the catch-all when null). */
+ *  in `box` (the catch-all when null). The text goes as is, and as escaped HTML
+ *  beside it; with a signature, both carry it, and the copy keeps the text sent. */
 export async function deliver(
   domain: string,
   from: string,
@@ -878,6 +882,9 @@ export async function deliver(
   opts: DeliverOptions = {},
 ): Promise<{ mailboxId: string | null; message: MailMessageView }> {
   const subject = input.subject.trim() || "(no subject)";
+  const sig = opts.signature ?? null;
+  const text = sig ? signText(input.text, sig) : input.text;
+  const html = sig ? signHtml(input.text, sig) : textToHtml(input.text);
   const attachments = (input.attachments ?? []).map((a) => ({ ...a, bytes: Buffer.from(a.content, "base64") }));
   const total = attachments.reduce((n, a) => n + a.bytes.byteLength, 0);
   if (total > MAX_OUTGOING_ATTACHMENT_BYTES) throw new Error(`Attachments exceed ${MAX_OUTGOING_ATTACHMENT_BYTES / 1024 / 1024} MB`);
@@ -911,8 +918,8 @@ export async function deliver(
         to: input.to.map((a) => ({ email: a.address, name: a.name || undefined })),
         cc: input.cc.length > 0 ? input.cc.map((a) => ({ email: a.address, name: a.name || undefined })) : undefined,
         subject,
-        text: input.text,
-        html: textToHtml(input.text),
+        text,
+        html,
         headers,
         attachments: attachments.length > 0
           ? attachments.map((a) => ({ filename: a.filename, type: a.contentType, content: a.content, disposition: "attachment" }))
@@ -943,7 +950,8 @@ export async function deliver(
     ccAddresses: input.cc,
     mailboxAddress: from,
     subject,
-    textBody: input.text,
+    textBody: text,
+    // The words, not the signature.
     snippet: makeSnippet(input.text),
     isRead: true,
     status,
@@ -997,6 +1005,9 @@ export interface ServerRef {
   instanceLabel: string;
   /** The project has more than one server: the label goes into the address. */
   multiple: boolean;
+  /** The server's public host as the manager knows it (vps-sso-origin.ts
+   *  instancePublicOrigin), which names it in a signed mail; null: none known. */
+  publicHost?: string | null;
 }
 
 export async function findServerMailbox(projectId: string, instanceId: string): Promise<ServerMailbox | null> {
@@ -1122,8 +1133,12 @@ export function overLimit(address: string, usage: ServerSendUsage, limits: Serve
 }
 
 /** Send as a server: from its own mailbox only, replying only to its own mail,
- *  within its limits, unless suspended. */
-export async function sendServerMail(box: ServerMailbox, input: Omit<SendMailInput, "from">): Promise<{ mailboxId: string; message: MailMessageView }> {
+ *  within its limits, unless suspended; signed when `opts.signature` says so. */
+export async function sendServerMail(
+  box: ServerMailbox,
+  input: Omit<SendMailInput, "from">,
+  opts: { signature?: MailSignature | null } = {},
+): Promise<{ mailboxId: string; message: MailMessageView }> {
   const { domain } = await getMailSettings();
   if (!domain) throw new Error("The mail domain isn't configured");
   if (box.suspended) throw new Error(`Sending from ${box.address} is suspended by a Genie superadmin`);
@@ -1144,6 +1159,6 @@ export async function sendServerMail(box: ServerMailbox, input: Omit<SendMailInp
     if (!row) throw new Error(`No message ${input.replyToMessageId} in ${box.address}`);
     parent = row;
   }
-  const sent = await deliver(domain, box.address, box, parent, input, null);
+  const sent = await deliver(domain, box.address, box, parent, input, null, { signature: opts.signature ?? null });
   return { mailboxId: box.id, message: sent.message };
 }
