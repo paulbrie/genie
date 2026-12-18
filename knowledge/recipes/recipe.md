@@ -4,7 +4,7 @@ title: Recipe
 description: A declarative descriptor for checking, installing, and uninstalling a piece of software on a VPS over SSH.
 resource: https://github.com/paulbrie/genie/blob/main/packages/manager/src/db/schema.ts#L135-L161
 tags: [vps, recipe, add-ons, ssh, provisioning]
-timestamp: 2026-06-14T00:00:00Z
+timestamp: 2026-12-18T00:00:00Z
 ---
 
 A **Recipe** is how Genie's "Add-ons" panel knows how to detect, install, and
@@ -86,6 +86,8 @@ executed by the Manager over SSH:
 2. **Install / Re-apply** — run `installScript` as root. `options` are exported as
    env vars; `secrets` are prompted via a modal each time and exported for the
    duration of the run only. The script **must be idempotent** so Re-apply is safe.
+   Work that can outlast the SSH limits below runs as a job on the server that
+   the Manager follows (see [below](#long-running-work-a-job-on-the-server-followed)).
 3. **Uninstall** — run `uninstallScript` as root.
 4. **Bootstrap** — `setupShSnippet` is concatenated into the project's `setup.sh`,
    so a newly-provisioned VM installs the software without a manual apply.
@@ -106,6 +108,38 @@ lands in the DB is fully-resolved bash. The helpers are:
   above its line's patched security release (floors in `node-runtime.ts`; EOL
   lines like 20.x never pass).
 
+# Long-running work: a job on the server, followed
+
+A recipe runs in one SSH exec, with limits: from a project's Recipes 10 min in
+all and 2 min without output (`vps:recipe:run`); from the admin "Manage VM"
+panel 15 min in all and 10 min without output (`admin:*:exec`). Since
+2026-12-18 a silence past the limit is an **error** ("Command timed out: no
+output for …", `idleIsError` in `ssh-client.ts`); before, the channel was closed
+and the output so far returned as **success**, so a recipe killed by the close
+showed as installed.
+
+A recipe whose work can outlast that (an install that waits for a person, a
+long upgrade) starts the work **detached** on the server (a `systemd-run` unit,
+or `setsid -f nohup`), and prints as its **last line**:
+
+```
+GENIE_FOLLOW {"v":1,"unit":"…","jobDir":"/run/…","log":"/var/log/….log","kind":"install"|"upgrade","attached":false,"mode":"systemd"|"setsid","deadlineSec":…,"setupPort":…,"setupCodeFile":"…"}
+```
+
+The handlers then follow the job (`execAndFollow` in `vps/detached-job.ts`)
+with short checks over SSH (45 s cap each; every 5 s, every 10 s while a
+person is awaited): the unit's state, the job's `pid` / `rc` / `reason` files,
+installer processes still running, the log from the last offset (64 KB at most
+a check), and, when `setupPort` is set, the setup page's `/setup/status`. They
+stream the log, say when a person must act and where, repeat it every 5
+minutes, and end on the job's exit status (`rc` written last by the job):
+success, failure with the reason and the log's last 20 lines, the deadline,
+the server unreachable for 6 checks in a row, or the browser gone. **Nothing a
+handler does after a recipe** (the SSH user re-probe, the stats sync, `done`)
+runs before the job ended well. The one-shot `vps:exec` can't follow and says
+so. The renderer's 15-minute exec timer counts from the last line received.
+[genie-local](./genie-local.md) is the recipe that uses it.
+
 # Provenance & sync
 
 * Built-in recipes are declared in `default-recipes.ts` and seeded on boot via
@@ -122,6 +156,8 @@ lands in the DB is fully-resolved bash. The helpers are:
 * [Genie Standard Setup](./genie-standard.md) — the baseline recipe applied to
   every VPS (the `genie` deploy user, Docker, Node 24, Claude Code, and the
   `genie-stats` service, which runs as `genie` with two capabilities rather than as root).
+* [genie-local](./genie-local.md) — the server's own admin dashboard, installed
+  or upgraded as a followed job.
 
 # Citations
 
@@ -129,3 +165,4 @@ lands in the DB is fully-resolved bash. The helpers are:
 [2] [RecipeInput + seedDefaultRecipes — recipes-service.ts](https://github.com/paulbrie/genie/blob/main/packages/manager/src/recipes-service.ts)
 [3] [Built-in recipes + BASH_HELPERS — default-recipes.ts](https://github.com/paulbrie/genie/blob/main/packages/manager/src/default-recipes.ts)
 [4] [RecipeCommand / RecipeOption / RecipeSecret — vps-recipes.tsx](https://github.com/paulbrie/genie/blob/main/packages/renderer/src/components/project/vps-recipes.tsx)
+[5] [Following a recipe's job — vps/detached-job.ts](https://github.com/paulbrie/genie/blob/main/packages/manager/src/vps/detached-job.ts)

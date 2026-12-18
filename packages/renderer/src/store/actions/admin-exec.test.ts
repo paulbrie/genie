@@ -101,6 +101,30 @@ describe("adminTazcloudExec — timeout", () => {
     });
     expect(chunks).toEqual(["step 1\n"]);
   });
+
+  it("counts the 15 minutes from the last chunk: a run that keeps talking is never cut", async () => {
+    // genie-local's install, followed by the manager, can last well over an
+    // hour; the manager streams a line at least every 5 minutes.
+    const promise = adminTazcloudExec("vm-1", "ubuntu", "install");
+    let settled = false;
+    void promise.then(() => { settled = true; });
+    for (let i = 0; i < 20; i++) {
+      await vi.advanceTimersByTimeAsync(300_000);
+      handlers["admin:tazcloud:exec:progress"]({ execId: "exec-1", chunk: `[manager] still waiting ${i}\n` });
+    }
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(899_000);
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(1_001);
+    await expect(promise).resolves.toMatchObject({ error: true });
+  });
+
+  it("drops the timer once the result is in", async () => {
+    const promise = adminTazcloudExec("vm-1", "ubuntu", "quick");
+    handlers["admin:tazcloud:exec:result"]({ execId: "exec-1", output: "ok", error: false });
+    await expect(promise).resolves.toEqual({ output: "ok", error: false });
+    expect(vi.getTimerCount()).toBe(0);
+  });
 });
 
 describe("adminTazcloudExec — concurrent execs", () => {

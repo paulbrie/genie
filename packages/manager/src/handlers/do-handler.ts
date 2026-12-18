@@ -18,6 +18,7 @@ import { attachDoDomain, detachDoDomain, loadNamecheapConfig, assertNamecheapCon
 import { connectSsh, pickWorkingSshUser, type SshConnectionConfig } from "../vps/ssh-client.js";
 import { vpsStatus, vpsStats, remoteDir } from "../vps/deploy-service.js";
 import { execCached } from "../vps/ssh-session-cache.js";
+import { execAndFollow, FOLLOW_PROBE_LIMITS, wsGone } from "../vps/detached-job.js";
 import { resetSnapshotMcpState } from "../vps/mcp-config-merge.js";
 import { sshStatsProbeEnabled } from "../vps/ssh-stats-disabled.js";
 import { getDb } from "../db/index.js";
@@ -343,10 +344,18 @@ export async function handleDoMessage(
         activeExecTargets.set(execId, sshConfig);
         const shQuote = (s: string) => `'${s.replaceAll("'", "'\\''")}'`;
         try {
-          const output = await execCached(sshConfig, `bash -c ${shQuote(`${command} 2>&1`)}`, (chunk) => {
-            send(ws, { type: "admin:droplets:exec:progress", payload: { execId, chunk } });
-          }, { timeoutMs: 900_000, idleTimeoutMs: 600_000 });
-          send(ws, { type: "admin:droplets:exec:result", payload: { execId, output } });
+          const progress = (chunk: string) => send(ws, { type: "admin:droplets:exec:progress", payload: { execId, chunk } });
+          // A quiet stretch is not success (the install that died with its session
+          // was reported done after 10 min without output). A recipe that starts
+          // its work as a job on the server is followed until that job ends.
+          const run = await execAndFollow({
+            start: () => execCached(sshConfig, `bash -c ${shQuote(`${command} 2>&1`)}`, progress, { timeoutMs: 900_000, idleTimeoutMs: 600_000, idleIsError: true }),
+            probe: (cmd) => execCached(sshConfig, cmd, undefined, FOLLOW_PROBE_LIMITS),
+            onData: progress,
+            isCancelled: () => !activeExecTargets.has(execId) || wsGone(ws),
+            label: pub.ip_address,
+          });
+          send(ws, { type: "admin:droplets:exec:result", payload: run.ok ? { execId, output: run.output } : { execId, output: run.output, error: true } });
         } finally { activeExecTargets.delete(execId); }
       } catch (err: unknown) {
         send(ws, { type: "admin:droplets:exec:result", payload: { execId, output: (err instanceof Error ? err.message : String(err)), error: true } });

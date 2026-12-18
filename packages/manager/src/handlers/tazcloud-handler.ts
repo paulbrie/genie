@@ -11,6 +11,7 @@ import * as cloudVmAliases from "../cloud/cloud-vm-alias-service.js";
 import * as settingsService from "../settings-service.js";
 import { tazcloudProvisionAndDeploy, tazcloudDestroyVm, ensureTazcloudKeyOnDisk, applyTazcloudFirewallPreset, cleanupTazcloudVmReferences } from "../vps/tazcloud-provision.js";
 import { createTazClient, sshUserForImage, type TazVm } from "../vps/tazcloud-api-client.js";
+import { execAndFollow, FOLLOW_PROBE_LIMITS, wsGone } from "../vps/detached-job.js";
 import { tazRestartVmAndWait } from "../vps/tazcloud-restart.js";
 import { gatherManagerNetEnv, buildVmDiagnostics } from "../vps/tazcloud-netdiag.js";
 import { getTazCapacity, setTazCapacity } from "../vps/taz-capacity.js";
@@ -33,6 +34,15 @@ import {
 
 /** Track active TazCloud deploy AbortControllers by projectId. */
 const activeTazAbortControllers = new Map<string, AbortController>();
+
+/** The VM's public origin from its TazCloud ingress, when it has one: where
+ *  genie-local's setup page is opened to confirm the host. */
+async function tazIngressOrigin(vmId: string): Promise<string | null> {
+  const tazToken = process.env.TAZCLOUD_API_TOKEN;
+  if (!tazToken) return null;
+  const ing = (await createTazClient(tazToken).getVm(vmId))?.ingress;
+  return ing?.domain ? (ing.url || `https://${ing.domain}`) : null;
+}
 
 /** Mirror a VM's TazCloud ingress (custom domain) onto its linked Genie project
  *  instance, so the project server card can show the domain without a live Taz
@@ -563,10 +573,19 @@ export async function handleTazcloudMessage(
         const shQuote = (s: string) => `'${s.replaceAll("'", "'\\''")}'`;
         try {
           await ensureServerTunnel(sshConfig, ws);
-          const output = await execCached(sshConfig, `bash -c ${shQuote(`${command} 2>&1`)}`, (chunk) => {
-            send(ws, { type: "admin:tazcloud:exec:progress", payload: { execId, chunk } });
-          }, { timeoutMs: 900_000, idleTimeoutMs: 600_000 });
-          send(ws, { type: "admin:tazcloud:exec:result", payload: { execId, output } });
+          const progress = (chunk: string) => send(ws, { type: "admin:tazcloud:exec:progress", payload: { execId, chunk } });
+          // A quiet stretch is not success (the install that died with its session
+          // was reported done after 10 min without output). A recipe that starts
+          // its work as a job on the server is followed until that job ends.
+          const run = await execAndFollow({
+            start: () => execCached(sshConfig, `bash -c ${shQuote(`${command} 2>&1`)}`, progress, { timeoutMs: 900_000, idleTimeoutMs: 600_000, idleIsError: true }),
+            probe: (cmd) => execCached(sshConfig, cmd, undefined, FOLLOW_PROBE_LIMITS),
+            onData: progress,
+            isCancelled: () => !activeExecTargets.has(execId) || wsGone(ws),
+            resolvePublicOrigin: () => tazIngressOrigin(vmId),
+            label: host,
+          });
+          send(ws, { type: "admin:tazcloud:exec:result", payload: run.ok ? { execId, output: run.output } : { execId, output: run.output, error: true } });
         } finally { activeExecTargets.delete(execId); }
       } catch (err: unknown) {
         send(ws, { type: "admin:tazcloud:exec:result", payload: { execId, output: (err instanceof Error ? err.message : String(err)), error: true } });

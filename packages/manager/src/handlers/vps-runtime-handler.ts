@@ -17,6 +17,8 @@ import { getVpsConnection } from "../vps/connection-resolver.js";
 import { getVmTraffic } from "../vps/vps-traffic.js";
 import { getVpsMetricHistory, getBulkVpsMetricHistory } from "../vps/vps-metric-service.js";
 import { GENIE_STANDARD_RECIPE_SLUG, syncGenieStatsOnVm } from "../vps/ensure-vps-stats.js";
+import { execAndFollow, FOLLOW_PROBE_LIMITS, hasFollowMarker, wsGone } from "../vps/detached-job.js";
+import { instancePublicOrigin } from "../vps/vps-sso-origin.js";
 import { pollVpsStats } from "../ssh/index.js";
 import { broadcastProjectList } from "../ws-server.js";
 /** Handle runtime `vps:*` ops — status, stats (except `vps:stats` itself which
@@ -289,6 +291,14 @@ export async function handleVpsRuntimeMessage(
       }
       try {
         const output = await execCached(execConn, `${command} 2>&1`, undefined, { timeoutMs: 30_000 });
+        if (hasFollowMarker(output)) {
+          // A recipe that started its work as a job on the server (genie-local):
+          // this one-shot exec can't follow it, so it isn't "done" either.
+          send(ws, { type: "vps:exec:result", payload: { execId, error: true, output:
+            `${output}\n[manager] The work goes on in the background on the server; this view can't follow it. ` +
+            `Follow it from the project's Recipes, or with the recipe's 'Tail install log' command.` } });
+          return true;
+        }
         send(ws, { type: "vps:exec:result", payload: { execId, output } });
       } catch (err: unknown) {
         send(ws, { type: "vps:exec:result", payload: { execId, output: (err instanceof Error ? err.message : String(err)), error: true } });
@@ -348,7 +358,7 @@ export async function handleVpsRuntimeMessage(
             const line = chunk.trimEnd();
             if (line) send(ws, { type: "vps:recipe:progress", payload: { projectId, instanceId, recipeId, message: line } });
           },
-          { timeoutMs: 300_000, idleTimeoutMs: 60_000 },
+          { timeoutMs: 300_000, idleTimeoutMs: 60_000, idleIsError: true },
         );
         send(ws, { type: "vps:recipe:uninstall:done", payload: { projectId, instanceId, recipeId } });
       } catch (err: unknown) {
@@ -373,15 +383,30 @@ export async function handleVpsRuntimeMessage(
       }
       void analyticsService.recordEvent({ userId, userName: null, event: "recipe.run", projectId, props: { recipeId }, ip: null });
       try {
-        await execCached(
-          vpsInst.connection,
-          `cat << 'GENIE_RECIPE_EOF' | bash 2>&1\n${script}\nGENIE_RECIPE_EOF`,
-          (chunk) => {
-            const line = chunk.trimEnd();
-            if (line) send(ws, { type: "vps:recipe:progress", payload: { projectId, instanceId, recipeId, message: line } });
-          },
-          { timeoutMs: 600_000, idleTimeoutMs: 120_000 },
-        );
+        const progress = (chunk: string) => {
+          const line = chunk.trimEnd();
+          if (line) send(ws, { type: "vps:recipe:progress", payload: { projectId, instanceId, recipeId, message: line } });
+        };
+        // A recipe that starts its work as a job on the server (genie-local's
+        // install) ends with a follow line: follow that job with short checks
+        // until it ends. Nothing below runs before, and none of it on a failure.
+        const run = await execAndFollow({
+          start: () => execCached(
+            vpsInst.connection,
+            `cat << 'GENIE_RECIPE_EOF' | bash 2>&1\n${script}\nGENIE_RECIPE_EOF`,
+            progress,
+            { timeoutMs: 600_000, idleTimeoutMs: 120_000, idleIsError: true },
+          ),
+          probe: (cmd) => execCached(vpsInst.connection, cmd, undefined, FOLLOW_PROBE_LIMITS),
+          onData: progress,
+          isCancelled: () => wsGone(ws),
+          resolvePublicOrigin: async () => instancePublicOrigin(vpsInst),
+          label: vpsInst.connection.host,
+        });
+        if (!run.ok) {
+          send(ws, { type: "vps:recipe:error", payload: { projectId, instanceId, recipeId, message: run.message ?? "The recipe's job did not finish" } });
+          return true;
+        }
 
         // Defensive: a recipe (notably Genie Standard Setup) may have just
         // created the `genie` user and chowned /opt/project to it. If the stored

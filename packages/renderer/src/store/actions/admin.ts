@@ -325,13 +325,7 @@ export function adminHetznerExec(
     pendingAdminExecs.set(execId, { resolve, onChunk, output: "" });
     wsSend("admin:hetzner:exec", { serverId, command, execId });
     attachAbort(execId, signal);
-    setTimeout(() => {
-      const pending = pendingAdminExecs.get(execId);
-      if (pending) {
-        pendingAdminExecs.delete(execId);
-        pending.resolve({ output: pending.output || "Command timed out", error: true });
-      }
-    }, 900_000);
+    armAdminExecTimer(execId);
   });
 }
 
@@ -555,9 +549,34 @@ interface PendingAdminExec {
   resolve: ExecResolve;
   onChunk?: ExecChunk;
   output: string;
+  timer?: ReturnType<typeof setTimeout>;
 }
 
 const pendingAdminExecs = new Map<string, PendingAdminExec>();
+
+/** Give up on an exec after this long WITHOUT A WORD from the manager: past
+ *  the server's own 10 min idle limit. Not a cap on the whole run: a recipe
+ *  whose install the manager follows (genie-local's, which can wait an hour
+ *  for the host to be confirmed) streams a line at least every 5 min. */
+const ADMIN_EXEC_SILENCE_MS = 900_000;
+
+function armAdminExecTimer(execId: string): void {
+  const pending = pendingAdminExecs.get(execId);
+  if (!pending) return;
+  if (pending.timer) clearTimeout(pending.timer);
+  pending.timer = setTimeout(() => {
+    const p = pendingAdminExecs.get(execId);
+    if (p) {
+      pendingAdminExecs.delete(execId);
+      p.resolve({ output: p.output || "Command timed out", error: true });
+    }
+  }, ADMIN_EXEC_SILENCE_MS);
+}
+
+/** Internal — handlers call it on each progress chunk: the run is alive. */
+export function touchPendingAdminExec(execId: string): void {
+  armAdminExecTimer(execId);
+}
 
 // When the WS drops (typically `tsx watch` restarting the dev manager), the
 // manager will never send a `:result` for any in-flight exec — the corresponding
@@ -583,6 +602,8 @@ export function getPendingAdminExec(execId: string): PendingAdminExec | undefine
 
 /** Internal — handlers remove the entry on `:result`. */
 export function deletePendingAdminExec(execId: string): void {
+  const pending = pendingAdminExecs.get(execId);
+  if (pending?.timer) clearTimeout(pending.timer);
   pendingAdminExecs.delete(execId);
 }
 
@@ -617,15 +638,7 @@ export function adminDropletExec(
     pendingAdminExecs.set(execId, { resolve, onChunk, output: "" });
     wsSend("admin:droplets:exec", { dropletId, command, execId });
     attachAbort(execId, signal);
-    // Recipe installs can take many minutes — match the server-side
-    // `idleTimeoutMs: 600_000` plus headroom.
-    setTimeout(() => {
-      const pending = pendingAdminExecs.get(execId);
-      if (pending) {
-        pendingAdminExecs.delete(execId);
-        pending.resolve({ output: pending.output || "Command timed out", error: true });
-      }
-    }, 900_000);
+    armAdminExecTimer(execId);
   });
 }
 
@@ -647,13 +660,7 @@ export function adminTazcloudExec(
     pendingAdminExecs.set(execId, { resolve, onChunk, output: "" });
     wsSend("admin:tazcloud:exec", { vmId, sshUser, host, command, execId });
     attachAbort(execId, signal);
-    setTimeout(() => {
-      const pending = pendingAdminExecs.get(execId);
-      if (pending) {
-        pendingAdminExecs.delete(execId);
-        pending.resolve({ output: pending.output || "Command timed out", error: true });
-      }
-    }, 900_000);
+    armAdminExecTimer(execId);
   });
 }
 

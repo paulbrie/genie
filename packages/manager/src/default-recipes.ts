@@ -9,6 +9,7 @@
 // is the fully-resolved bash. The renderer never needs to know about it.
 import type { RecipeInput } from "./recipes-service.js";
 import { NODE_BASH_HELPERS, NODE_PATCHED_FLOOR, NODESOURCE_DEB_SETUP_URL, NODESOURCE_RPM_SETUP_URL, VM_NODE_MAJOR } from "./node-runtime.js";
+import { FOLLOW_MARKER, INSTALLER_PROCESS_RE } from "./vps/detached-job.js";
 
 export const BASH_HELPERS = `log() { printf '[%s] %s\\n' "$(date '+%H:%M:%S')" "$*"; }
 # Make glibc prefer IPv4 over IPv6 for DNS resolution, plus export NODE_OPTIONS
@@ -427,6 +428,343 @@ GENIE_FW_TIMER
   sudo systemctl enable genie-firewall.service > /dev/null 2>&1 || true
   sudo systemctl enable --now genie-firewall.timer > /dev/null 2>&1 || true
   sudo /usr/local/sbin/genie-firewall 2>&1 | sed 's/^/  /'`;
+
+// --- genie-local: the install (or upgrade) as a detached job ---
+// The recipe never runs genie-local's install in its own SSH session: install.sh
+// can wait an hour for a person to confirm the host on its setup page, and a
+// session that goes (the admin exec closed its channel after 10 min without
+// output, 2026-12-18) took the installer with it. The recipe starts the work
+// as a job of its own on the server, a systemd unit or, without systemd, a
+// setsid process, prints the line the manager follows it by, and returns; the
+// manager follows the job with short checks (vps/detached-job.ts). A re-apply
+// while the job runs follows it instead of starting a second one.
+
+export const GENIE_LOCAL_JOB = {
+  unit: "genie-install",
+  jobDir: "/run/genie-install",
+  log: "/var/log/genie-local-install.log",
+  /** install.sh's setup page (SETUP_PORT), and its /setup/status. */
+  setupPort: 3001,
+  /** The installer waits about an hour for the host to be confirmed, then installs in 5-15 min. */
+  installDeadlineSec: 100 * 60,
+  upgradeDeadlineSec: 40 * 60,
+} as const;
+
+/** The job: written to <job dir>/run.sh by the recipe and run as root with two
+ *  arguments, the job directory (root-only, 0700) and the log. Everything it
+ *  prints goes to the log; it writes its pid, its exit status (rc) when it
+ *  ends, and one line (reason) when it fails. Its other inputs, some secret,
+ *  come from <job dir>/env (0600), read once and removed. */
+export const GENIE_LOCAL_JOB_SCRIPT = `#!/bin/bash
+# genie-local's install or upgrade, started by the Genie manager's genie-local
+# recipe as a job of its own (systemd unit ${GENIE_LOCAL_JOB.unit}, or setsid),
+# never inside the SSH session that started it. The manager follows it.
+set -eE -o pipefail
+GL_JOB_DIR="$1"; GL_LOG="$2"
+exec </dev/null >>"$GL_LOG" 2>&1
+echo "$$" > "$GL_JOB_DIR/pid"
+trap 'gl_rc=$?; echo "$gl_rc" > "$GL_JOB_DIR/rc.tmp" && mv -f "$GL_JOB_DIR/rc.tmp" "$GL_JOB_DIR/rc"' EXIT
+# A stop (systemctl stop, kill) still leaves an exit status behind.
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+trap 'exit 130' INT
+gl_reason() { [ -s "$GL_JOB_DIR/reason" ] || printf '%s\\n' "$*" | head -c 300 > "$GL_JOB_DIR/reason"; }
+# (BASH_COMMAND is the command as written, never its expanded values.)
+trap 'gl_reason "a step of the $GL_KIND failed (exit $?, line $LINENO of the job: $BASH_COMMAND)"' ERR
+export HOME="\${HOME:-/root}"
+set -a
+. "$GL_JOB_DIR/env"
+set +a
+rm -f "$GL_JOB_DIR/env"
+export DEBIAN_FRONTEND=noninteractive
+# For an install.sh that detaches itself when run from a session: it already is detached.
+export GENIE_INSTALL_DETACHED=1
+${BASH_HELPERS}
+gl_fail() { gl_reason "$*"; log "ERROR: $*"; exit 1; }
+
+# A green result must mean a working dashboard, not just "the script ran".
+health_check() {
+  log "Verifying admin.service + dashboard..."
+  local i svc_ok=0 code=000
+  for i in $(seq 1 45); do
+    if systemctl is-active --quiet admin.service; then svc_ok=1; break; fi
+    sleep 2
+  done
+  if [ "$svc_ok" != 1 ]; then
+    log "admin.service is not active; its last journal lines:"
+    journalctl -u admin.service -n 25 --no-pager 2>/dev/null | sed 's/^/  /' || true
+    gl_fail "admin.service is not active after the $GL_KIND"
+  fi
+  for i in $(seq 1 30); do
+    code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/admin/login 2>/dev/null) || code=000
+    if [ "$code" = 200 ]; then log "Dashboard healthy: HTTP 200 on /admin/login."; return 0; fi
+    sleep 2
+  done
+  gl_fail "the dashboard did not answer on :3000 (last HTTP status: $code)"
+}
+
+log "genie-local $GL_KIND started (pid $$), detached from the session that started it."
+if [ "$GL_KIND" = upgrade ]; then
+  # ---- Upgrade in place (re-apply on an installed box) ----------------------
+  # install.sh never updates an existing tree ("tree already present"), and its
+  # re-run currently desyncs the DB password (see genie-local TASKS.md), so the
+  # upgrade avoids it entirely: fetch the fresh clone locally, hard-reset
+  # tracked files (untracked .env.local/.mcp.json/projects/ survive), refresh
+  # deps, migrate, restart.
+  log "Upgrading in place (code, deps, migrations; config untouched)..."
+  sudo -u genie -H git -C "$GL_INSTALL_DIR" fetch "$SRC" HEAD 2>&1 | sed 's/^/  /'
+  sudo -u genie -H git -C "$GL_INSTALL_DIR" reset --hard FETCH_HEAD 2>&1 | sed 's/^/  /'
+  # This path skips install.sh, so it also owns keeping node on a patched
+  # release (boxes installed before the Node.js October 2026 security release
+  # run EOL 20.x). Before npm install, so deps install against the new node.
+  if ! node_is_patched; then
+    log "Node.js $(node --version 2>/dev/null || echo missing) is not a patched release — upgrading to Node ${VM_NODE_MAJOR} via NodeSource..."
+    curl -4 -fsSL ${NODESOURCE_DEB_SETUP_URL} | bash - 2>&1 | sed 's/^/  /'
+    wait_apt; apt-get -o Acquire::ForceIPv4=true -o DPkg::Lock::Timeout=300 install -y -qq nodejs 2>&1 | sed 's/^/  /'
+    node_is_patched || log "WARNING: Node.js $(node --version) is still below the patched releases (${Object.values(NODE_PATCHED_FLOOR).join(" / ")}) — the NodeSource repo may lag; re-apply later."
+  fi
+  for pkg in admin tools tools/local-genie-mcp; do
+    if [ -f "$GL_INSTALL_DIR/$pkg/package.json" ]; then
+      log "npm install: $pkg..."
+      sudo -u genie -H bash -lc "cd $GL_INSTALL_DIR/$pkg && npm install --no-audit --no-fund" 2>&1 | tail -3 | sed 's/^/  /'
+    fi
+  done
+  log "Running DB migrations..."
+  MIGRATE_URL=$(grep -E '^DATABASE_URL=' "$GL_INSTALL_DIR/admin/.env.local" 2>/dev/null | head -1 | cut -d= -f2- || true)
+  if [ -n "$MIGRATE_URL" ]; then
+    sudo -u genie -H bash -lc "cd $GL_INSTALL_DIR/admin && DATABASE_URL='$MIGRATE_URL' npm run db:migrate" 2>&1 | tail -5 | sed 's/^/  /'
+  else
+    log "WARNING: no DATABASE_URL in admin/.env.local — skipping migrations."
+  fi
+  log "Restarting services..."
+  systemctl restart admin.service
+  systemctl restart genie-stats.service 2>/dev/null || true
+  systemctl reload nginx 2>/dev/null || true
+  # The admin's privileged helpers, as install.sh installs them (admin-ctl for the deploy and dev controls,
+  # ft-nginx-reload for the nginx reload after an app's port is set; the sudoers file names both): refreshed from
+  # the pulled tree, since install.sh doesn't run here and boxes installed before 2026-12 miss ft-nginx-reload.
+  if [ -f "$GL_INSTALL_DIR/admin/ops/ft-nginx-reload" ]; then
+    log "Privileged helpers (admin-ctl, ft-nginx-reload, sudoers)..."
+    install -o root -g root -m 0755 "$GL_INSTALL_DIR/admin/ops/admin-ctl" /usr/local/bin/admin-ctl
+    install -o root -g root -m 0755 "$GL_INSTALL_DIR/admin/ops/ft-nginx-reload" /usr/local/bin/ft-nginx-reload
+    install -o root -g root -m 0440 "$GL_INSTALL_DIR/admin/ops/admin-supervisor.sudoers" /etc/sudoers.d/admin-supervisor
+    visudo -cf /etc/sudoers.d/admin-supervisor > /dev/null || { rm -f /etc/sudoers.d/admin-supervisor; log "WARNING: the sudoers file failed validation and was removed: the admin's deploy and nginx controls are off."; }
+  fi
+  # code-server at /vscode/ (the admin's "VS Code" link): boxes installed while
+  # this recipe passed INSTALL_CODE_SERVER=0 have none, and install.sh never
+  # runs again here. deploy/code-server.sh is idempotent: a box that has it
+  # (this recipe's or the 'VS Code (code-server)' recipe's) keeps it, a running
+  # code-server is not restarted, and the nginx route is added only when missing.
+  if [ -f "$GL_INSTALL_DIR/deploy/code-server.sh" ]; then
+    log "code-server at /vscode/ (deploy/code-server.sh)..."
+    bash "$GL_INSTALL_DIR/deploy/code-server.sh" 2>&1 | sed 's/\\x1b\\[[0-9;]*m//g; s/^/  /' \\
+      || log "WARNING: deploy/code-server.sh failed — the admin's VS Code link may give 404 (rerun: sudo /opt/project/deploy/code-server.sh)."
+  fi
+else
+  # ---- Fresh install --------------------------------------------------------
+  # install.sh gets only the values the person gave (it generates the admin
+  # password and leaves a placeholder VPS token otherwise). code-server comes
+  # with it (INSTALL_CODE_SERVER=1, its default): deploy/code-server.sh writes
+  # code-server.service on 127.0.0.1:13337, the unit and port the 'VS Code
+  # (code-server)' recipe uses too, so that recipe then finds it INSTALLED.
+  log "Running deploy/install.sh (Node ${VM_NODE_MAJOR}, PostgreSQL 17, nginx, admin dashboard, migrations — typically 5-15 min, after the host is confirmed)..."
+  if bash "$SRC/deploy/install.sh"; then :; else
+    gl_fail "deploy/install.sh exited with code $?"
+  fi
+  # An install.sh that handed the install to a process of its own (one that
+  # detaches itself when it thinks it runs in a session): this job lasts until
+  # that one is done too, so its end, and what the manager shows, is the install's.
+  i=0
+  while pids="$(pgrep -f '${INSTALLER_PROCESS_RE}' 2>/dev/null | xargs)"; [ -n "$pids" ]; do
+    [ "$i" = 0 ] && log "install.sh handed the install to another process (pid $pids): waiting for it to end."
+    i=$((i + 1))
+    [ "$i" -gt 1440 ] && gl_fail "the installer (pid $pids) was still running after 2 hours"
+    sleep 5
+  done
+fi
+rm -rf "$SRC"
+health_check
+log "genie-local ready."
+log "  Dashboard: http://$(hostname -I 2>/dev/null | awk '{print $1}'):3000/admin"
+log "  Login:     $(awk -F= '/^ADMIN_USER=/{print $2}' "$GL_INSTALL_DIR/admin/.env.local" 2>/dev/null || echo admin) — the password is in $GL_INSTALL_DIR/admin/.env.local (the recipe's 'Show dashboard login' command)."
+if grep -q REPLACE_WITH_GENIE_VPS_TOKEN "$GL_INSTALL_DIR/.mcp.json" 2>/dev/null; then
+  log "  NOTE: $GL_INSTALL_DIR/.mcp.json still holds a placeholder token — edit it to enable the genie-* MCP servers."
+fi
+`;
+
+/** Bash functions the genie-local recipe starts, finds or refuses its job
+ *  with (exported for the tests, which run them against stubs; they set
+ *  GENIE_LOCAL_TEST_ROOT to put every path under a scratch directory). */
+export const GENIE_LOCAL_START_HELPERS = `GL_ROOT="\${GENIE_LOCAL_TEST_ROOT:-}"
+GL_UNIT=${GENIE_LOCAL_JOB.unit}
+GL_JOB_DIR="$GL_ROOT${GENIE_LOCAL_JOB.jobDir}"
+GL_LOG="$GL_ROOT${GENIE_LOCAL_JOB.log}"
+GL_INSTALL_DIR="$GL_ROOT/opt/project"
+GL_ADMIN_UNIT_FILE="$GL_ROOT/etc/systemd/system/admin.service"
+GL_SETUP_PORT=${GENIE_LOCAL_JOB.setupPort}
+SRC="$GL_ROOT/tmp/genie-local-src"
+gl_read() { sudo cat "$1" 2>/dev/null || true; }
+gl_where() { if [ "$1" = systemd ]; then echo "unit $GL_UNIT"; else echo "a setsid process, pid in $GL_JOB_DIR/pid"; fi; }
+
+# Our job is at work: its unit is up, or (setsid) its pid lives and it wrote no exit status yet.
+gl_job_running() {
+  case "$(systemctl show -p ActiveState --value "$GL_UNIT.service" 2>/dev/null)" in
+    active|activating|deactivating|reloading) return 0 ;;
+  esac
+  local pid
+  pid="$(gl_read "$GL_JOB_DIR/pid")"
+  [ -n "$pid" ] && ! sudo test -e "$GL_JOB_DIR/rc" && sudo kill -0 "$pid" 2>/dev/null
+}
+
+# The line the manager follows the job by (vps/detached-job.ts), printed last.
+gl_follow_line() { # started|attached  install|upgrade  systemd|setsid
+  local deadline=${GENIE_LOCAL_JOB.upgradeDeadlineSec} port=0 attached=false
+  if [ "$2" = install ]; then deadline=${GENIE_LOCAL_JOB.installDeadlineSec}; port=$GL_SETUP_PORT; fi
+  if [ "$1" = attached ]; then attached=true; fi
+  printf '${FOLLOW_MARKER}{"v":1,"unit":"%s","jobDir":"%s","log":"%s","kind":"%s","attached":%s,"mode":"%s","deadlineSec":%s,"setupPort":%s,"setupCodeFile":"%s"}\\n' \\
+    "$GL_UNIT" "$GL_JOB_DIR" "$GL_LOG" "$2" "$attached" "$3" "$deadline" "$port" "$GL_INSTALL_DIR/setup-code.txt"
+}
+
+# A re-apply while the job runs (a second click, another admin, the manager
+# retrying after a dropped connection) follows that job and starts nothing.
+gl_attach_if_running() {
+  gl_job_running || return 1
+  local kind mode
+  kind="$(gl_read "$GL_JOB_DIR/kind" | tr -dc a-z)"; [ "$kind" = upgrade ] || kind=install
+  mode="$(gl_read "$GL_JOB_DIR/mode" | tr -dc a-z)"; [ "$mode" = setsid ] || mode=systemd
+  log "An $kind is already running on this server ($(gl_where "$mode")): following it instead of starting another."
+  gl_follow_line attached "$kind" "$mode"
+}
+
+# An install.sh this recipe didn't start (by hand, or by a manager from before
+# 2026-12-18, in a session of its own): a second install would race it.
+gl_refuse_foreign_installer() {
+  local pids
+  pids="$(pgrep -f '${INSTALLER_PROCESS_RE}' 2>/dev/null | xargs || true)"
+  [ -z "$pids" ] && return 0
+  log "ERROR: deploy/install.sh is already running on this server (pid $pids), not as this recipe's job: started by hand or by an older manager."
+  log "  Let it finish (its output may be in $GL_LOG), or stop it (sudo kill $pids), then apply again."
+  exit 1
+}
+
+# Installed, so a re-apply upgrades in place? Not when the last install on
+# this box (since it booted) failed, or one never got as far as its services:
+# that runs again as an install, from the start.
+gl_installed() {
+  [ -f "$GL_INSTALL_DIR/admin/package.json" ] && sudo test -d "$GL_INSTALL_DIR/.git" || return 1
+  if [ "$(gl_read "$GL_JOB_DIR/kind")" = install ] && [ "$(gl_read "$GL_JOB_DIR/rc")" != 0 ]; then return 1; fi
+  [ -f "$GL_ADMIN_UNIT_FILE" ]
+}
+
+# Write the job's files, start it on its own, print the follow line.  $1 = install|upgrade
+gl_start_job() {
+  local kind="$1" mode=setsid stale i
+  if [ -d "$GL_ROOT/run/systemd/system" ] && command -v systemd-run > /dev/null 2>&1; then mode=systemd; fi
+  sudo mkdir -p "$GL_JOB_DIR"
+  sudo chmod 0700 "$GL_JOB_DIR"
+  sudo rm -f "$GL_JOB_DIR/pid" "$GL_JOB_DIR/rc" "$GL_JOB_DIR/rc.tmp" "$GL_JOB_DIR/reason" "$GL_JOB_DIR/env"
+  # A setup page left by an earlier attempt (nothing runs now, see above)
+  # holds the port the new one needs: install.sh would stop at "setup server
+  # failed to start". Its state in /tmp/genie-setup stays, for an install.sh
+  # that picks up from it.
+  stale="$(pgrep -f '^([^ ]*/)?node ([^ ]*/)?deploy/setup-server\\.mjs( |$)' 2>/dev/null | xargs || true)"
+  if [ -n "$stale" ]; then
+    log "Stopping a setup page left by an earlier attempt (pid $stale): it holds port $GL_SETUP_PORT."
+    sudo kill $stale 2>/dev/null || true
+  fi
+  # The previous attempt's log stays as .1; this one starts a new log that
+  # only root and adm read (it shows the setup code).
+  sudo mkdir -p "$(dirname "$GL_LOG")"
+  if sudo test -s "$GL_LOG"; then sudo mv -f "$GL_LOG" "$GL_LOG.1"; sudo chmod 0640 "$GL_LOG.1"; fi
+  sudo sh -c "umask 027 && : > '$GL_LOG'"
+  sudo chmod 0640 "$GL_LOG"
+  sudo chgrp adm "$GL_LOG" 2>/dev/null || true
+  # The job's inputs, some secret (the admin password, the VPS token): a
+  # root-only file it reads once and removes. Never in the unit's properties or
+  # on a command line, which any local user can read.
+  {
+    printf 'GL_KIND=%q\\n' "$kind"
+    printf 'SRC=%q\\n' "$SRC"
+    printf 'GL_INSTALL_DIR=%q\\n' "$GL_INSTALL_DIR"
+    if [ "$kind" = install ]; then
+      if [ -n "\${PUBLIC_HOST:-}" ]; then printf 'PUBLIC_HOST=%q\\n' "$PUBLIC_HOST"; fi
+      if [ -n "\${ADMIN_PASSWORD:-}" ]; then printf 'ADMIN_PASSWORD=%q\\n' "$ADMIN_PASSWORD"; fi
+      if [ -n "\${GENIE_VPS_TOKEN:-}" ]; then printf 'GENIE_VPS_TOKEN=%q\\n' "$GENIE_VPS_TOKEN"; fi
+    fi
+  } | sudo sh -c "umask 077 && cat > '$GL_JOB_DIR/env'"
+  sudo sh -c "umask 077 && cat > '$GL_JOB_DIR/run.sh'" <<'GENIE_LOCAL_JOB'
+${GENIE_LOCAL_JOB_SCRIPT}GENIE_LOCAL_JOB
+  printf '%s\\n' "$kind" | sudo sh -c "cat > '$GL_JOB_DIR/kind'"
+  printf '%s\\n' "$mode" | sudo sh -c "cat > '$GL_JOB_DIR/mode'"
+  if [ "$mode" = systemd ]; then
+    # Its own unit: no session, terminal or pipe of ours; when it ends, what it
+    # left running in its cgroup (the setup page of a failed install) ends too.
+    sudo systemctl reset-failed "$GL_UNIT.service" > /dev/null 2>&1 || true
+    sudo systemd-run --unit="$GL_UNIT" --collect --quiet \\
+      --description="genie-local $kind (started by the Genie manager's recipe)" \\
+      --property=KillMode=control-group \\
+      /bin/bash "$GL_JOB_DIR/run.sh" "$GL_JOB_DIR" "$GL_LOG"
+  else
+    # No systemd: a new session, no terminal, nothing tied to this one.
+    sudo setsid -f nohup /bin/bash "$GL_JOB_DIR/run.sh" "$GL_JOB_DIR" "$GL_LOG" < /dev/null > /dev/null 2>&1
+  fi
+  for i in $(seq 1 30); do
+    if sudo test -s "$GL_JOB_DIR/pid"; then break; fi
+    sleep 0.5
+  done
+  if ! sudo test -s "$GL_JOB_DIR/pid"; then
+    log "ERROR: the $kind did not start ($(gl_where "$mode")). Last lines of $GL_LOG:"
+    sudo tail -n 20 "$GL_LOG" 2>/dev/null | sed 's/^/  /' || true
+    if [ "$mode" = systemd ]; then sudo journalctl -u "$GL_UNIT" -n 10 --no-pager 2>/dev/null | sed 's/^/  /' || true; fi
+    exit 1
+  fi
+  log "Started the $kind as $(gl_where "$mode"), on its own: nothing on the server depends on this connection. Log: $GL_LOG"
+  gl_follow_line started "$kind" "$mode"
+}`;
+
+export const GENIE_LOCAL_INSTALL_SCRIPT = `set -e
+set -o pipefail
+export DEBIAN_FRONTEND=noninteractive
+${BASH_HELPERS}
+${GENIE_LOCAL_START_HELPERS}
+# One install or upgrade at a time: a running one is followed, never doubled.
+if gl_attach_if_running; then exit 0; fi
+gl_refuse_foreign_installer
+# genie-local's installer pulls from GitHub, NodeSource, PGDG and npm — all
+# CDN-fronted and v6-flaky on Taz VMs (taz-ipv6-quirk). The gai.conf rule
+# persists, so the job gets it too.
+force_ipv4_dns
+# GITHUB_PAT arrives via the secrets modal (exported per-apply, never persisted).
+if [ -z "\${GITHUB_PAT:-}" ]; then
+  log "ERROR: GITHUB_PAT is required — paulbrie/genie-local is a private repo."; exit 1
+fi
+if ! command -v apt-get > /dev/null 2>&1; then
+  log "ERROR: genie-local's deploy/install.sh targets Ubuntu 24.04 (apt) — unsupported package manager."; exit 1
+fi
+log "Installing prerequisites (git, curl)..."
+wait_apt; sudo -E apt-get -o Acquire::ForceIPv4=true -o DPkg::Lock::Timeout=300 update -qq
+wait_apt; sudo -E apt-get -o Acquire::ForceIPv4=true -o DPkg::Lock::Timeout=300 install -y -qq git curl ca-certificates > /dev/null
+log "Cloning paulbrie/genie-local (private, via PAT)..."
+sudo rm -rf "$SRC"
+# Full clone (no --depth 1): the upgrade does a local git fetch from this
+# tree, and git refuses to serve fetches FROM a shallow repository.
+git clone "https://x-access-token:\${GITHUB_PAT}@github.com/paulbrie/genie-local.git" "$SRC" 2>&1 | sed 's/^/  /'
+# Scrub the token from the clone immediately — install.sh may copy this tree to
+# /opt/project, and a credentialed remote URL must not travel with it.
+git -C "$SRC" remote set-url origin https://github.com/paulbrie/genie-local.git
+# genie must be able to fetch from this tree (git's dubious-ownership check
+# rejects repos owned by another user), and install.sh copies it as genie too.
+sudo chown -R genie:genie "$SRC" 2>/dev/null || true
+if gl_installed; then
+  log "Existing install detected: upgrading in place (code, deps, migrations; config untouched)."
+  gl_start_job upgrade
+else
+  if [ -z "\${PUBLIC_HOST:-}" ]; then
+    log "No PUBLIC_HOST: the installer serves a setup page at the box's public URL and waits (about an hour) for"
+    log "  you to confirm the host there. The manager shows where, with the setup code the form asks for, once the page is up."
+  fi
+  gl_start_job install
+fi`;
 
 export const DEFAULT_RECIPES: RecipeInput[] = [
   {
@@ -2178,155 +2516,10 @@ log "Done."`,
     slug: "genie-local",
     label: "Genie Local (Projects Supervisor)",
     icon: "MonitorCog",
-    description: `Install a full Genie server from the private paulbrie/genie-local repo via its deploy/install.sh: Node ${VM_NODE_MAJOR}, PostgreSQL 17 (PGDG), nginx on :3000 fronting the admin Next.js dashboard (admin.service, next dev on :3001), genie-stats, generated admin/.env.local + .mcp.json, and Drizzle migrations (code-server is left to the dedicated recipe). Targets a fresh Ubuntu 24.04 VM. Re-applying on an installed box upgrades in place (Node when below its patched security release, code + deps + migrations; config untouched). Both paths end with a health check — green means the dashboard answers on :3000. Prompts for a GitHub PAT at apply time (repo is private; pre-filled from Settings → Genie Local) — the token is used only to clone and never stored on the VM.`,
+    description: `Install a full Genie server from the private paulbrie/genie-local repo via its deploy/install.sh: Node ${VM_NODE_MAJOR}, PostgreSQL 17 (PGDG), nginx on :3000 fronting the admin Next.js dashboard (admin.service, next dev on :3001), genie-stats, generated admin/.env.local + .mcp.json, and Drizzle migrations (code-server is left to the dedicated recipe). Targets a fresh Ubuntu 24.04 VM. Re-applying on an installed box upgrades in place (Node when below its patched security release, code + deps + migrations; config untouched). Both run as a job of their own on the server (systemd unit genie-install, or setsid), not in the recipe's SSH session, which the manager follows with short checks: it can wait for you to confirm the host on the installer's setup page, and a dropped connection or a closed view never stops it; applying again while it runs follows it instead of starting another. Both end with a health check — green means the dashboard answers on :3000. Prompts for a GitHub PAT at apply time (repo is private; pre-filled from Settings → Genie Local) — the token is used only to clone and never stored on the VM.`,
     port: 3000,
     checkScript: `if [ -d /opt/project/admin ] && systemctl is-enabled --quiet admin.service 2>/dev/null; then echo "INSTALLED"; else echo "NOT_INSTALLED"; fi`,
-    installScript: `set -e
-set -o pipefail
-export DEBIAN_FRONTEND=noninteractive
-${BASH_HELPERS}
-# genie-local's installer pulls from GitHub, NodeSource, PGDG and npm — all
-# CDN-fronted and v6-flaky on Taz VMs (taz-ipv6-quirk).
-force_ipv4_dns
-# GITHUB_PAT arrives via the secrets modal (exported per-apply, never persisted).
-if [ -z "\${GITHUB_PAT:-}" ]; then
-  log "ERROR: GITHUB_PAT is required — paulbrie/genie-local is a private repo."; exit 1
-fi
-if ! command -v apt-get > /dev/null 2>&1; then
-  log "ERROR: genie-local's deploy/install.sh targets Ubuntu 24.04 (apt) — unsupported package manager."; exit 1
-fi
-log "Installing prerequisites (git, curl)..."
-wait_apt; sudo -E apt-get -o Acquire::ForceIPv4=true -o DPkg::Lock::Timeout=300 update -qq
-wait_apt; sudo -E apt-get -o Acquire::ForceIPv4=true -o DPkg::Lock::Timeout=300 install -y -qq git curl ca-certificates > /dev/null
-SRC=/tmp/genie-local-src
-log "Cloning paulbrie/genie-local (private, via PAT)..."
-sudo rm -rf "$SRC"
-# Full clone (no --depth 1): the upgrade path below does a local git fetch from
-# this tree, and git refuses to serve fetches FROM a shallow repository.
-git clone "https://x-access-token:\${GITHUB_PAT}@github.com/paulbrie/genie-local.git" "$SRC" 2>&1 | sed 's/^/  /'
-# Scrub the token from the clone immediately — install.sh may copy this tree to
-# /opt/project, and a credentialed remote URL must not travel with it.
-git -C "$SRC" remote set-url origin https://github.com/paulbrie/genie-local.git
-# genie must be able to fetch from this tree (git's dubious-ownership check
-# rejects repos owned by another user), and install.sh copies it as genie too.
-sudo chown -R genie:genie "$SRC" 2>/dev/null || true
-
-# Shared post-install/upgrade gate: a green result must mean a working
-# dashboard, not just "the script ran".
-health_check() {
-  log "Verifying admin.service + dashboard..."
-  svc_ok=0
-  for i in $(seq 1 45); do
-    if sudo systemctl is-active --quiet admin.service; then svc_ok=1; break; fi
-    sleep 2
-  done
-  if [ "$svc_ok" != 1 ]; then
-    log "ERROR: admin.service is not active — last journal lines:"
-    sudo journalctl -u admin.service -n 25 --no-pager 2>/dev/null | sed 's/^/  /'
-    exit 1
-  fi
-  code=000
-  for i in $(seq 1 30); do
-    code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/admin/login 2>/dev/null || echo 000)
-    if [ "$code" = "200" ]; then log "Dashboard healthy — HTTP 200 on /admin/login."; return 0; fi
-    sleep 2
-  done
-  log "ERROR: dashboard did not answer on :3000 (last HTTP status: $code)."
-  exit 1
-}
-
-if [ -f /opt/project/admin/package.json ] && sudo test -d /opt/project/.git; then
-  # ---- Upgrade in place (re-apply on an installed box) ----------------------
-  # install.sh never updates an existing tree ("tree already present"), and its
-  # re-run currently desyncs the DB password (see genie-local TASKS.md), so the
-  # upgrade path avoids it entirely: fetch the fresh clone locally, hard-reset
-  # tracked files (untracked .env.local/.mcp.json/projects/ survive), refresh
-  # deps, migrate, restart.
-  log "Existing install detected — upgrading in place (code, deps, migrations; config untouched)..."
-  sudo -u genie -H git -C /opt/project fetch "$SRC" HEAD 2>&1 | sed 's/^/  /'
-  sudo -u genie -H git -C /opt/project reset --hard FETCH_HEAD 2>&1 | sed 's/^/  /'
-  # This path skips install.sh, so it also owns keeping node on a patched
-  # release (boxes installed before the Node.js October 2026 security release
-  # run EOL 20.x). Before npm install, so deps install against the new node.
-  if ! node_is_patched; then
-    log "Node.js $(node --version 2>/dev/null || echo missing) is not a patched release — upgrading to Node ${VM_NODE_MAJOR} via NodeSource..."
-    curl -4 -fsSL ${NODESOURCE_DEB_SETUP_URL} | sudo -E bash - 2>&1 | sed 's/^/  /'
-    wait_apt; sudo -E apt-get -o Acquire::ForceIPv4=true -o DPkg::Lock::Timeout=300 install -y -qq nodejs 2>&1 | sed 's/^/  /'
-    node_is_patched || log "WARNING: Node.js $(node --version) is still below the patched releases (${Object.values(NODE_PATCHED_FLOOR).join(" / ")}) — the NodeSource repo may lag; re-apply later."
-  fi
-  for pkg in admin tools tools/local-genie-mcp; do
-    if [ -f "/opt/project/$pkg/package.json" ]; then
-      log "npm install: $pkg..."
-      sudo -u genie -H bash -lc "cd /opt/project/$pkg && npm install --no-audit --no-fund" 2>&1 | tail -3 | sed 's/^/  /'
-    fi
-  done
-  log "Running DB migrations..."
-  MIGRATE_URL=$(sudo grep -E '^DATABASE_URL=' /opt/project/admin/.env.local 2>/dev/null | head -1 | cut -d= -f2- || true)
-  if [ -n "$MIGRATE_URL" ]; then
-    sudo -u genie -H bash -lc "cd /opt/project/admin && DATABASE_URL='$MIGRATE_URL' npm run db:migrate" 2>&1 | tail -5 | sed 's/^/  /'
-  else
-    log "WARNING: no DATABASE_URL in admin/.env.local — skipping migrations."
-  fi
-  log "Restarting services..."
-  sudo systemctl restart admin.service
-  sudo systemctl restart genie-stats.service 2>/dev/null || true
-  sudo systemctl reload nginx 2>/dev/null || true
-  # code-server at /vscode/ (the admin's "VS Code" link): boxes installed while
-  # this recipe passed INSTALL_CODE_SERVER=0 have none, and install.sh never
-  # runs again here. deploy/code-server.sh is idempotent: a box that has it
-  # (this recipe's or the 'VS Code (code-server)' recipe's) keeps it, a running
-  # code-server is not restarted, and the nginx route is added only when missing.
-  # The admin's privileged helpers, as install.sh installs them (admin-ctl for the deploy and dev controls,
-  # ft-nginx-reload for the nginx reload after an app's port is set; the sudoers file names both): refreshed from
-  # the pulled tree, since install.sh doesn't run here and boxes installed before 2026-12 miss ft-nginx-reload.
-  if [ -f /opt/project/admin/ops/ft-nginx-reload ]; then
-    log "Privileged helpers (admin-ctl, ft-nginx-reload, sudoers)..."
-    sudo install -o root -g root -m 0755 /opt/project/admin/ops/admin-ctl /usr/local/bin/admin-ctl
-    sudo install -o root -g root -m 0755 /opt/project/admin/ops/ft-nginx-reload /usr/local/bin/ft-nginx-reload
-    sudo install -o root -g root -m 0440 /opt/project/admin/ops/admin-supervisor.sudoers /etc/sudoers.d/admin-supervisor
-    sudo visudo -cf /etc/sudoers.d/admin-supervisor > /dev/null || { sudo rm -f /etc/sudoers.d/admin-supervisor; log "WARNING: the sudoers file failed validation and was removed: the admin's deploy and nginx controls are off."; }
-  fi
-  if [ -f /opt/project/deploy/code-server.sh ]; then
-    log "code-server at /vscode/ (deploy/code-server.sh)..."
-    sudo bash /opt/project/deploy/code-server.sh 2>&1 | sed 's/\\x1b\\[[0-9;]*m//g; s/^/  /' \\
-      || log "WARNING: deploy/code-server.sh failed — the admin's VS Code link may give 404 (rerun: sudo /opt/project/deploy/code-server.sh)."
-  fi
-else
-  # ---- Fresh install --------------------------------------------------------
-  # Pass through only the values the user actually provided — install.sh has
-  # sane defaults (generates ADMIN_PASSWORD, placeholder GENIE_VPS_TOKEN).
-  # code-server comes with it (INSTALL_CODE_SERVER=1, install.sh's default):
-  # deploy/code-server.sh writes code-server.service on 127.0.0.1:13337, the
-  # unit and port the 'VS Code (code-server)' recipe uses too, so that recipe
-  # then finds it INSTALLED and leaves it alone; the admin's "VS Code" link
-  # (/vscode/, behind the admin login) works from the first boot. Boxes
-  # installed with INSTALL_CODE_SERVER=0 (how this recipe ran until 2026-12)
-  # get it from the upgrade path below.
-  ENV_ARGS=(SOURCE_DIR="$SRC")
-  if [ -n "\${PUBLIC_HOST:-}" ]; then ENV_ARGS+=(PUBLIC_HOST="$PUBLIC_HOST"); fi
-  if [ -n "\${ADMIN_PASSWORD:-}" ]; then ENV_ARGS+=(ADMIN_PASSWORD="$ADMIN_PASSWORD"); fi
-  if [ -n "\${GENIE_VPS_TOKEN:-}" ]; then ENV_ARGS+=(GENIE_VPS_TOKEN="$GENIE_VPS_TOKEN"); fi
-  log "Running deploy/install.sh (Node ${VM_NODE_MAJOR}, PostgreSQL 17, nginx, admin dashboard, migrations — typically 5-15 min)..."
-  if [ -z "\${PUBLIC_HOST:-}" ]; then
-    log "  No PUBLIC_HOST: open the box's public URL to confirm it. The setup code the form asks for"
-    log "  is printed below and saved on the box: sudo cat /opt/project/setup-code.txt"
-  fi
-  # Strip install.sh's ANSI colors (the output pane renders raw text), keep a
-  # copy on the box for post-mortems, and indent for the pane. sed -u: unbuffered,
-  # or a pipe holds lines back, e.g. the setup code while install.sh waits for the form.
-  sudo "\${ENV_ARGS[@]}" bash "$SRC/deploy/install.sh" 2>&1 \\
-    | sed -u 's/\\x1b\\[[0-9;]*m//g' \\
-    | sudo tee /var/log/genie-local-install.log \\
-    | sed -u 's/^/  /'
-fi
-sudo rm -rf "$SRC"
-health_check
-log "genie-local ready."
-log "  Dashboard: http://$(hostname -I 2>/dev/null | awk '{print $1}'):3000/admin"
-log "  Login:     $(sudo awk -F= '/^ADMIN_USER=/{print $2}' /opt/project/admin/.env.local 2>/dev/null || echo admin) / $(sudo awk -F= '/^ADMIN_PASSWORD=/{print $2}' /opt/project/admin/.env.local 2>/dev/null || echo '(see /opt/project/admin/.env.local)')"
-if sudo grep -q REPLACE_WITH_GENIE_VPS_TOKEN /opt/project/.mcp.json 2>/dev/null; then
-  log "  NOTE: /opt/project/.mcp.json still holds a placeholder token — edit it to enable the genie-* MCP servers."
-fi`,
+    installScript: GENIE_LOCAL_INSTALL_SCRIPT,
     uninstallScript: `set -e
 ${BASH_HELPERS}
 log "Stopping and disabling admin.service..."
@@ -2350,7 +2543,10 @@ rm -rf /tmp/genie-local-src`,
       { name: "Services status", command: `for u in admin genie-stats postgresql nginx code-server; do echo "$u: $(systemctl is-active $u 2>/dev/null || echo missing)"; done` },
       { name: "admin.service status", command: "sudo systemctl status admin --no-pager 2>&1 | head -20" },
       { name: "Tail admin logs (last 80)", command: "sudo journalctl -u admin.service -n 80 --no-pager" },
-      { name: "Tail install log (last 80)", command: "sudo tail -n 80 /var/log/genie-local-install.log 2>/dev/null || echo '(no install log — box predates logging, or upgraded-only)'" },
+      { name: "Tail install log (last 80)", command: "if sudo test -f /var/log/genie-local-install.log; then sudo tail -n 80 /var/log/genie-local-install.log | sed 's/\\x1b\\[[0-9;]*m//g'; else echo '(no install log — box predates logging)'; fi" },
+      { name: "Install job status", command: `if systemctl is-active --quiet genie-install 2>/dev/null; then sudo systemctl status genie-install --no-pager 2>&1 | head -12; else echo "genie-install: not running"; R=$(sudo cat /run/genie-install/rc 2>/dev/null); if [ -n "$R" ]; then echo "last job ($(sudo cat /run/genie-install/kind 2>/dev/null)): exit $R $(sudo cat /run/genie-install/reason 2>/dev/null)"; fi; fi` },
+      // setsid mode (no systemd): the job leads its own process group, so the group goes, install.sh included.
+      { name: "Stop the install job", command: `if systemctl is-active --quiet genie-install 2>/dev/null; then sudo systemctl stop genie-install && echo "stopped genie-install"; else P=$(sudo cat /run/genie-install/pid 2>/dev/null); if [ -n "$P" ] && ! sudo test -e /run/genie-install/rc && sudo kill -TERM -- "-$P" 2>/dev/null; then echo "stopped the job's process group ($P)"; else echo "no install job running"; fi; fi` },
       { name: "Hit dashboard (nginx :3000)", command: "curl -fsS -o /dev/null -w 'HTTP %{http_code} in %{time_total}s\\n' http://127.0.0.1:3000/admin || echo 'not reachable yet'" },
       { name: "Show dashboard login", command: `sudo grep -E '^ADMIN_(USER|PASSWORD)=' /opt/project/admin/.env.local 2>/dev/null || echo '(no /opt/project/admin/.env.local)'` },
       { name: "MCP token status", command: `sudo grep -q REPLACE_WITH_GENIE_VPS_TOKEN /opt/project/.mcp.json 2>/dev/null && echo 'PLACEHOLDER — edit /opt/project/.mcp.json' || echo 'token set (or file missing)'` },

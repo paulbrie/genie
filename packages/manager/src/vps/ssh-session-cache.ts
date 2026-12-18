@@ -1,6 +1,7 @@
 import type { WebSocket } from "ws";
 import {
   connectSsh,
+  type ExecOpts,
   type ShellHandle,
   type SshConnectionConfig,
   type SshSession,
@@ -457,7 +458,7 @@ export async function execCached(
   cfg: SshConnectionConfig,
   command: string,
   onData?: (data: string) => void,
-  opts?: { timeoutMs?: number; idleTimeoutMs?: number },
+  opts?: ExecOpts,
 ): Promise<string> {
   const key = keyOf(cfg);
   const entry = ensureEntry(cfg);

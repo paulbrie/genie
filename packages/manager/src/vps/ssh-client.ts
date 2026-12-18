@@ -46,8 +46,21 @@ export interface ShellHandle {
   getTraffic(): { bytesIn: number; bytesOut: number };
 }
 
+/** Limits of one exec. `timeoutMs` caps the whole run (rejects). `idleTimeoutMs`
+ *  closes the channel after that long without output and, by default, RESOLVES
+ *  with the output so far, as if the command had finished: a quiet command is
+ *  then reported as done while it may still be running, or be cut off when it
+ *  next writes. `idleIsError` makes that close reject instead (its message says
+ *  "timed out", so execCached doesn't take it for a dead connection and re-run
+ *  the command): for recipe installs, where a quiet stretch is not success. */
+export interface ExecOpts {
+  timeoutMs?: number;
+  idleTimeoutMs?: number;
+  idleIsError?: boolean;
+}
+
 export interface SshSession {
-  exec(cmd: string, onData?: (data: string) => void, opts?: { timeoutMs?: number; idleTimeoutMs?: number }): Promise<string>;
+  exec(cmd: string, onData?: (data: string) => void, opts?: ExecOpts): Promise<string>;
   execStreaming(command: string, opts?: { pty?: boolean }): Promise<StreamingChannel>;
   /** Open an interactive shell (PTY) channel multiplexed on this connection. */
   openShell(opts: {
@@ -115,7 +128,7 @@ function makeSession(conn: Client, onClose?: () => void, onSessionClosed?: () =>
   });
 
   return {
-    exec(cmd: string, onData?: (data: string) => void, opts?: { timeoutMs?: number; idleTimeoutMs?: number }): Promise<string> {
+    exec(cmd: string, onData?: (data: string) => void, opts?: ExecOpts): Promise<string> {
       return new Promise((res, rej) => {
         let timer: ReturnType<typeof setTimeout> | undefined;
         let idleTimer: ReturnType<typeof setTimeout> | undefined;
@@ -137,7 +150,15 @@ function makeSession(conn: Client, onClose?: () => void, onSessionClosed?: () =>
           idleTimer = setTimeout(() => {
             settle(() => {
               try { stream.close(); } catch {}
-              res(output);
+              if (opts.idleIsError) {
+                const secs = Math.round(opts.idleTimeoutMs! / 1000);
+                rej(new Error(
+                  `Command timed out: no output for ${secs}s, so the manager stopped waiting and closed the session ` +
+                  `(anything still running on the server may have been cut off).`,
+                ));
+              } else {
+                res(output);
+              }
             });
           }, opts.idleTimeoutMs);
         }

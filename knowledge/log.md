@@ -1,6 +1,8 @@
 # Genie Knowledge Bundle — Update Log
 
 ## 2026-12-18
+* **Creation**: Added [genie-local](/recipes/genie-local.md) — the install and the upgrade run as a job of their own on the server (unit `genie-install`, or setsid), followed by the Manager; a re-apply follows a running job, refuses beside an install.sh it didn't start, and installs again after a failed one.
+* **Update**: [Recipe](/recipes/recipe.md) — long-running work as a followed job (`GENIE_FOLLOW`, `vps/detached-job.ts`); an SSH exec's silence past its limit is an error, no longer success.
 * **Update**: [Mail](/mail.md) — signed mail: `signature: "chief_of_staff"` on `mail_send`, `mail_reply` and `mail_respond` has the manager add "Spiridush (Chief of Staff) on" the server's host (the token's own instance, never the caller) in both parts, with the blinking wisp GIF in the HTML, served at `/api/public/mail/spiridush-wisp-1.gif` (cached a year, made by `npm run mail:wisp-gif`); callers still send no HTML.
 
 ## 2026-12-17

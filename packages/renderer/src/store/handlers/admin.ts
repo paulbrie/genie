@@ -16,6 +16,7 @@ import type {
 import {
   deletePendingAdminExec,
   getPendingAdminExec,
+  touchPendingAdminExec,
   loadAdminDroplets,
   loadAdminHetznerServers,
   loadAdminRows,
@@ -359,6 +360,7 @@ export const handlers: HandlerMap = {
     const pending = getPendingAdminExec(payload.execId);
     if (!pending) return;
     pending.output += payload.chunk;
+    touchPendingAdminExec(payload.execId);
     pending.onChunk?.(payload.chunk);
   },
 
@@ -450,6 +452,7 @@ export const handlers: HandlerMap = {
     const pending = getPendingAdminExec(payload.execId);
     if (!pending) return;
     pending.output += payload.chunk;
+    touchPendingAdminExec(payload.execId);
     pending.onChunk?.(payload.chunk);
   },
 
@@ -761,6 +764,7 @@ export const handlers: HandlerMap = {
     const pending = getPendingAdminExec(payload.execId);
     if (!pending) return;
     pending.output += payload.chunk;
+    touchPendingAdminExec(payload.execId);
     pending.onChunk?.(payload.chunk);
   },
 
