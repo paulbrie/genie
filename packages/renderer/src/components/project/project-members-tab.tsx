@@ -1,12 +1,14 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Crown, Plus, Users, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { FilterableSelect } from "@/components/ui/filterable-select";
+import { TeamPicker } from "@/components/admin/team-picker";
 import { useDeepSubject } from "subjecto/react";
 import { $admin } from "@/store/subjects";
 import {
   addProjectMember,
   addProjectTeam,
+  loadAdminOrgs,
   loadAdminTeams,
   loadAdminUsers,
   loadProjectMembers,
@@ -25,12 +27,22 @@ export function ProjectMembersTab({ project }: { project: ProjectDef }) {
   const [projectTeamsMap] = useDeepSubject($admin, "projectTeams");
   const [usersSlice] = useDeepSubject($admin, "users");
   const [teamsSlice] = useDeepSubject($admin, "teams");
+  const [orgsSlice] = useDeepSubject($admin, "orgs");
   const allUsers = usersSlice.list;
   const allTeams = teamsSlice.list;
   const members = projectMembersMap[project.id] || [];
   const projectTeams = projectTeamsMap[project.id] || [];
   const [adding, setAdding] = useState(false);
   const [addingTeam, setAddingTeam] = useState(false);
+  const addTeamButtonRef = useRef<HTMLButtonElement>(null);
+  const wasAddingTeam = useRef(false);
+
+  // When the team picker's row closes (a team added, or ×), focus goes back to
+  // the Add Team button.
+  useEffect(() => {
+    if (wasAddingTeam.current && !addingTeam) addTeamButtonRef.current?.focus();
+    wasAddingTeam.current = addingTeam;
+  }, [addingTeam]);
 
   useEffect(() => {
     loadProjectMembers(project.id);
@@ -54,6 +66,15 @@ export function ProjectMembersTab({ project }: { project: ProjectDef }) {
   // already a secondary team on this project.
   const usedTeamIds = new Set([project.teamId, ...projectTeams.map((t) => t.teamId)].filter(Boolean));
   const candidateTeams = allTeams.filter((t) => !usedTeamIds.has(t.id));
+
+  // The team list above is loaded once; read it again when the picker opens so
+  // a team made since then (e.g. from an org's settings) is offered too, and the
+  // orgs once, to show each team's organization under its name.
+  function openTeamPicker() {
+    loadAdminTeams();
+    if (orgsSlice.list.length === 0) loadAdminOrgs();
+    setAddingTeam(true);
+  }
 
   return (
     <div className="py-4 space-y-4">
@@ -152,7 +173,7 @@ export function ProjectMembersTab({ project }: { project: ProjectDef }) {
       <div className="flex items-center justify-between pt-2">
         <h3 className="text-lg font-medium">Project Teams</h3>
         {canManage && !addingTeam && candidateTeams.length > 0 && (
-          <Button size="sm" onClick={() => setAddingTeam(true)}>
+          <Button ref={addTeamButtonRef} size="sm" onClick={openTeamPicker}>
             <Plus size={14} className="mr-1" /> Add Team
           </Button>
         )}
@@ -161,20 +182,18 @@ export function ProjectMembersTab({ project }: { project: ProjectDef }) {
       {canManage && addingTeam && (
         <div className="flex items-center gap-2">
           <div className="flex-1 max-w-md">
-            <FilterableSelect
-              value=""
-              placeholder="Select team…"
-              emptyText="No matching teams"
-              options={candidateTeams.map((t) => ({ value: t.id, label: t.name }))}
-              onChange={(teamId) => {
-                if (teamId) {
-                  addProjectTeam(project.id, teamId);
-                  setAddingTeam(false);
-                }
+            <TeamPicker
+              aria-label="Add a team to this project"
+              teams={candidateTeams}
+              orgs={orgsSlice.list}
+              defaultOpen
+              onSelect={(teamId) => {
+                addProjectTeam(project.id, teamId);
+                setAddingTeam(false);
               }}
             />
           </div>
-          <Button size="sm" variant="ghost" onClick={() => setAddingTeam(false)}>
+          <Button size="sm" variant="ghost" aria-label="Cancel adding a team" onClick={() => setAddingTeam(false)}>
             <X size={14} />
           </Button>
         </div>

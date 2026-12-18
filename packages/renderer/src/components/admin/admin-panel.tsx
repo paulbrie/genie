@@ -1325,6 +1325,7 @@ export function AdminPanel() {
           user={editingUser}
           teams={teamsState.list}
           teamMembers={teamsState.members}
+          orgs={orgsState.list}
           onClose={() => setEditingUser(null)}
         />
       )}

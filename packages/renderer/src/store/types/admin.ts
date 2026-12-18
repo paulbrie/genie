@@ -359,6 +359,8 @@ export interface AdminUser {
 export interface AdminTeam {
   id: string;
   name: string;
+  /** Owning org; null for legacy teams and teams made from the admin's Teams tab. */
+  orgId?: string | null;
   createdAt: string;
 }
 

@@ -1,24 +1,41 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ChevronDown, ChevronUp, Crown, Pencil, Plus, Trash2, X } from "lucide-react";
-import type { AdminState, AdminTeam, AdminTeamMember, AdminUser } from "@/store/types";
-import { addTeamMember, createTeam, deleteTeam, removeTeamMember, saveUser, setTeamMemberRole, updateTeam } from "@/store/actions";
+import type { AdminOrg, AdminState, AdminTeam, AdminTeamMember, AdminUser } from "@/store/types";
+import { addTeamMember, createTeam, deleteTeam, loadAdminTeams, removeTeamMember, saveUser, setTeamMemberRole, updateTeam } from "@/store/actions";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
+import { TeamPicker } from "./team-picker";
 
 const TEAM_ROLES: ("member" | "owner" | "superadmin")[] = ["member", "owner", "superadmin"];
 const USER_ROLES: ("user" | "tazcloud" | "admin" | "superadmin")[] = ["user", "tazcloud", "admin", "superadmin"];
 
-export function UserDrawer({ user, teams, teamMembers, onClose }: { user: AdminUser; teams: AdminTeam[]; teamMembers: AdminTeamMember[]; onClose: () => void }) {
+export function UserDrawer({ user, teams, teamMembers, orgs, onClose }: { user: AdminUser; teams: AdminTeam[]; teamMembers: AdminTeamMember[]; orgs: AdminOrg[]; onClose: () => void }) {
   const [name, setName] = useState(user.name);
   const [validated, setValidated] = useState(user.validated);
   const [role, setRole] = useState<"user" | "tazcloud" | "admin" | "superadmin">(user.role || "user");
   const [addingTeam, setAddingTeam] = useState(false);
   const [addTeamRole, setAddTeamRole] = useState<"member" | "owner" | "superadmin">("member");
+  const addTeamButtonRef = useRef<HTMLButtonElement>(null);
+  const wasAddingTeam = useRef(false);
 
   useEffect(() => { setName(user.name); setValidated(user.validated); setRole(user.role || "user"); }, [user]);
 
+  // The teams and memberships are fetched when the Users tab opens and only
+  // patched by this page's own admin:teams:* replies, so a team made since then
+  // from an org's settings (org:teams:create) was missing here until the tab
+  // was opened again. Read them again whenever a user's drawer opens.
+  useEffect(() => { loadAdminTeams(); }, [user.id]);
+
+  // When the add row closes (a team picked, or ×), focus goes back to its button.
+  useEffect(() => {
+    if (wasAddingTeam.current && !addingTeam) addTeamButtonRef.current?.focus();
+    wasAddingTeam.current = addingTeam;
+  }, [addingTeam]);
+
+  // Every team except those the user is already in (they are listed above,
+  // each with its role and ×). Nothing else is left out.
   const userTeams = teamMembers.filter((m: AdminTeamMember) => m.userId === user.id);
   const availableTeams = teams.filter((t: AdminTeam) => !userTeams.some((m: AdminTeamMember) => m.teamId === t.id));
 
@@ -28,7 +45,7 @@ export function UserDrawer({ user, teams, teamMembers, onClose }: { user: AdminU
   };
 
   return (
-    <div className="fixed right-0 top-0 h-screen w-[420px] z-50 bg-mantle border-l border-surface0 flex flex-col shadow-lg">
+    <div className="fixed right-0 top-0 h-screen w-full max-w-[420px] z-50 bg-mantle border-l border-surface0 flex flex-col shadow-lg">
       <div className="flex items-center justify-between px-4 py-3 border-b border-surface0">
         <h2 className="text-base font-semibold text-text">Edit User</h2>
         <Button size="sm" variant="ghost" onClick={onClose}><X size={16} /></Button>
@@ -103,33 +120,34 @@ export function UserDrawer({ user, teams, teamMembers, onClose }: { user: AdminU
             {/* Add to team */}
             {addingTeam ? (
               <div className="flex items-center gap-2">
-                <select
-                  className="bg-surface0 border border-surface1 rounded px-2 py-1.5 text-md text-text flex-1"
-                  defaultValue=""
-                  onChange={(e) => {
-                    if (e.target.value) {
-                      addTeamMember(e.target.value, user.id, addTeamRole);
+                <div className="flex-1 min-w-0">
+                  <TeamPicker
+                    aria-label="Add to team"
+                    teams={availableTeams}
+                    orgs={orgs}
+                    // Focused, not opened: the role beside it is picked first.
+                    autoFocus
+                    onSelect={(teamId) => {
+                      addTeamMember(teamId, user.id, addTeamRole);
                       setAddingTeam(false);
                       setAddTeamRole("member");
-                    }
-                  }}
-                >
-                  <option value="" disabled>Select team...</option>
-                  {availableTeams.map((t: AdminTeam) => <option key={t.id} value={t.id}>{t.name}</option>)}
-                </select>
+                    }}
+                  />
+                </div>
                 <select
+                  aria-label="Role in the team"
                   className="bg-surface0 border border-surface1 rounded px-2 py-1.5 text-md text-text"
                   value={addTeamRole}
                   onChange={(e) => setAddTeamRole(e.target.value as typeof addTeamRole)}
                 >
                   {TEAM_ROLES.map((r) => <option key={r} value={r}>{r}</option>)}
                 </select>
-                <Button size="sm" variant="ghost" onClick={() => setAddingTeam(false)}>
+                <Button size="sm" variant="ghost" aria-label="Cancel adding to a team" onClick={() => setAddingTeam(false)}>
                   <X size={14} />
                 </Button>
               </div>
             ) : availableTeams.length > 0 ? (
-              <Button size="sm" variant="ghost" onClick={() => setAddingTeam(true)}>
+              <Button ref={addTeamButtonRef} size="sm" variant="ghost" onClick={() => setAddingTeam(true)}>
                 <Plus size={14} className="mr-1" /> Add to Team
               </Button>
             ) : null}
